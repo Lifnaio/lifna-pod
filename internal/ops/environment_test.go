@@ -123,6 +123,9 @@ func TestEnsureStartsEnvironmentWithoutSecretsInArgs(t *testing.T) {
 	if !strings.Contains(d.envFile, "STRIPE_KEY=sk_live_secret\n") || !strings.Contains(d.envFile, "LIFNA_REDIS_PASSWORD=0123456789abcdef0123\n") {
 		t.Fatalf("env file %q", d.envFile)
 	}
+	if !d.called("network inspect lifna-acme-net") || !d.called("run -d --name lifna-acme-main --restart unless-stopped --network lifna-acme-net") {
+		t.Fatalf("not on the site network: %v", d.calls)
+	}
 	if !d.called("run -d --name lifna-acme-redis") || !d.called("run -d --name lifna-acme-main") || !d.called("volume create") {
 		t.Fatalf("calls %v", d.calls)
 	}
@@ -142,6 +145,8 @@ func TestEnsureRefusesUnsafeParams(t *testing.T) {
 		"label for other site": func(p map[string]any) { p["labels"] = map[string]string{"lifna.site": "other"} },
 		"multi-line env":       func(p map[string]any) { p["env"] = map[string]string{"KEY": "a\nINJECTED=1"} },
 		"bad env name":         func(p map[string]any) { p["env"] = map[string]string{"A-B": "x"} },
+		"shared network":       func(p map[string]any) { p["network"] = "lifna-net" },
+		"other site network":   func(p map[string]any) { p["network"] = "lifna-other-net" },
 		"short redis password": func(p map[string]any) {
 			p["redis"] = map[string]string{"container": "lifna-acme-redis", "image": "redis:7", "password": "short"}
 		},

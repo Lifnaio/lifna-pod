@@ -20,7 +20,6 @@ const maxOutputBytes = 256 * 1024
 
 var (
 	volumeName  = regexp.MustCompile(`^lifna-[a-z0-9][a-z0-9-]{0,150}$`)
-	networkName = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 	imageRef    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]{0,200}(@sha256:[a-f0-9]{64})?$`)
 	envKey      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 	siteSlug    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,80}$`)
@@ -53,11 +52,13 @@ func (s *envSpec) validate(needImage bool) error {
 	if !containerName.MatchString(s.Container) || !strings.HasPrefix(s.Container, "lifna-"+s.Site+"-") {
 		return fmt.Errorf("params.container must be lifna-%s-<env>", s.Site)
 	}
+	// Each site gets its own network on a Pod, so one customer's containers can't reach
+	// another's database, Redis or PHP even when they share the server.
 	if s.Network == "" {
-		s.Network = "lifna-net"
+		s.Network = "lifna-" + s.Site + "-net"
 	}
-	if !networkName.MatchString(s.Network) {
-		return errors.New("params.network is not a valid network name")
+	if s.Network != "lifna-"+s.Site+"-net" {
+		return fmt.Errorf("params.network must be lifna-%s-net", s.Site)
 	}
 	if s.Redis != nil {
 		if s.Redis.Container != "lifna-"+s.Site+"-redis" || !imageRef.MatchString(s.Redis.Image) || len(s.Redis.Password) < 16 || strings.ContainsAny(s.Redis.Password, "\r\n\x00") {
@@ -176,7 +177,7 @@ func ensureNetwork(ctx context.Context, d Docker, name string) error {
 	if _, err := d.Run(ctx, "network", "inspect", name); err == nil {
 		return nil
 	}
-	_, err := d.Run(ctx, "network", "create", name)
+	_, err := d.Run(ctx, "network", "create", "--label", "lifna.role=site-network", name)
 	return err
 }
 
