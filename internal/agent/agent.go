@@ -19,15 +19,13 @@ import (
 	"time"
 
 	"github.com/lifnaio/lifna-pod/internal/facts"
+	"github.com/lifnaio/lifna-pod/internal/ops"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
 	"github.com/lifnaio/lifna-pod/internal/state"
 )
 
 // Version is set at build time with -ldflags "-X github.com/lifnaio/lifna-pod/internal/agent.Version=…".
 var Version = "0.1.0-dev"
-
-// Capabilities lists the operations this build can run. Core only sends operations listed here.
-var Capabilities = []string{}
 
 // ErrRejected means Core refused the Pod's identity (revoked, unknown or bad signature).
 var ErrRejected = errors.New("core rejected this pod")
@@ -36,6 +34,7 @@ var ErrRejected = errors.New("core rejected this pod")
 type Agent struct {
 	Store  state.Store
 	Facts  facts.Collector
+	Ops    ops.Registry
 	HTTP   *http.Client
 	Logger *slog.Logger
 	Now    func() time.Time
@@ -46,6 +45,7 @@ func New(store state.Store) *Agent {
 	return &Agent{
 		Store:  store,
 		Facts:  facts.Default(),
+		Ops:    ops.Default(ops.CLI{}),
 		HTTP:   &http.Client{Timeout: 30 * time.Second},
 		Logger: slog.Default(),
 		Now:    time.Now,
@@ -67,7 +67,7 @@ func ValidateCoreURL(raw string) (string, error) {
 }
 
 func (a *Agent) report(ctx context.Context) protocol.Report {
-	return protocol.Report{PodVersion: Version, Capabilities: Capabilities, Capacity: a.Facts.Capacity(ctx)}
+	return protocol.Report{PodVersion: Version, Capabilities: a.Ops.Capabilities(), Capacity: a.Facts.Capacity(ctx)}
 }
 
 // Enrol registers this host with Core using a single-use token, and saves the result.
@@ -106,6 +106,8 @@ func (a *Agent) Enrol(ctx context.Context, coreURL, token string) (state.State, 
 		ServerSlug:               resp.ServerSlug,
 		ProtocolVersion:          resp.ProtocolVersion,
 		HeartbeatIntervalSeconds: resp.HeartbeatIntervalSeconds,
+		JobSigningPublicKey:      resp.JobSigningPublicKey,
+		JobSigningKeyID:          resp.JobSigningKeyID,
 	}
 	if err := a.Store.Save(st); err != nil {
 		return st, err
@@ -184,6 +186,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	st, err := a.Store.Load()
 	if err != nil {
 		return err
+	}
+	if st.JobSigningPublicKey != "" {
+		go a.runJobs(ctx, st)
+	} else {
+		a.Logger.Warn("Core gave no job signing key at enrolment; this Pod will only send heartbeats")
 	}
 	wait := interval(st.HeartbeatIntervalSeconds)
 	failures := 0

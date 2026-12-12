@@ -8,6 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -77,10 +80,84 @@ type EnrolResponse struct {
 	ServerSlug               string `json:"server_slug"`
 	ProtocolVersion          string `json:"protocol_version"`
 	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
+	JobSigningPublicKey      string `json:"job_signing_public_key"`
+	JobSigningKeyID          string `json:"job_signing_key_id"`
 }
 
 // HeartbeatResponse is Core's answer to a heartbeat.
 type HeartbeatResponse struct {
 	Status                   string `json:"status"`
 	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
+}
+
+// Lease is Core's answer to POST /api/pod/v1/jobs/lease. Job is nil when there is no work.
+type Lease struct {
+	Job         *SignedJob `json:"job"`
+	PollSeconds int        `json:"poll_seconds"`
+}
+
+// SignedJob carries the envelope as the exact bytes Core signed, so nothing is re-serialised before verifying.
+type SignedJob struct {
+	Envelope     string `json:"envelope"`
+	Signature    string `json:"signature"`
+	KeyID        string `json:"key_id"`
+	LeaseSeconds int    `json:"lease_seconds"`
+}
+
+// Job is a verified envelope.
+type Job struct {
+	JobID            string          `json:"job_id"`
+	PodID            int64           `json:"pod_id"`
+	Operation        string          `json:"operation"`
+	OperationVersion int             `json:"operation_version"`
+	EnvironmentID    *int64          `json:"environment_id"`
+	Params           json.RawMessage `json:"params"`
+	IdempotencyKey   string          `json:"idempotency_key"`
+	Attempt          int             `json:"attempt"`
+	TimeoutSeconds   int             `json:"timeout_seconds"`
+	IssuedAt         int64           `json:"issued_at"`
+	ExpiresAt        int64           `json:"expires_at"`
+}
+
+// VerifyJob checks Core's signature over the envelope and decodes it.
+func VerifyJob(pub ed25519.PublicKey, signed SignedJob) (Job, error) {
+	var job Job
+	sig, err := base64.StdEncoding.DecodeString(signed.Signature)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return job, errors.New("job signature or pinned key is malformed")
+	}
+	if !ed25519.Verify(pub, []byte("lifna-job-v1\n"+signed.Envelope), sig) {
+		return job, errors.New("job signature does not match Core's pinned key")
+	}
+	if err := json.Unmarshal([]byte(signed.Envelope), &job); err != nil {
+		return job, fmt.Errorf("job envelope: %w", err)
+	}
+	return job, nil
+}
+
+// LogLine is one structured log entry sent with a job event.
+type LogLine struct {
+	Level   string `json:"level"`
+	Step    string `json:"step,omitempty"`
+	Message string `json:"message"`
+}
+
+// JobEvent reports progress; Core answers whether the job should be cancelled.
+type JobEvent struct {
+	Sequence int       `json:"sequence"`
+	Progress *int      `json:"progress,omitempty"`
+	Step     string    `json:"step,omitempty"`
+	Logs     []LogLine `json:"logs"`
+}
+
+// JobEventResponse is Core's answer to a job event.
+type JobEventResponse struct {
+	Cancel bool `json:"cancel"`
+}
+
+// JobResult finishes a job.
+type JobResult struct {
+	Status string         `json:"status"`
+	Result map[string]any `json:"result,omitempty"`
+	Error  string         `json:"error,omitempty"`
 }

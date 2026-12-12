@@ -24,6 +24,9 @@ type State struct {
 	ServerSlug               string `json:"server_slug"`
 	ProtocolVersion          string `json:"protocol_version"`
 	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
+	// JobSigningPublicKey is Core's key, pinned at enrolment. Jobs signed by anything else are refused.
+	JobSigningPublicKey string `json:"job_signing_public_key"`
+	JobSigningKeyID     string `json:"job_signing_key_id"`
 }
 
 // Store reads and writes files in one directory, /etc/lifna-pod by default.
