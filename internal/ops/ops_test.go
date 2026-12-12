@@ -18,6 +18,10 @@ func (f fakeDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 	return []byte(out), nil
 }
 
+func (f fakeDocker) Exec(_ context.Context, _ []byte, args ...string) (ExecResult, error) {
+	return ExecResult{ExitCode: 1}, nil
+}
+
 type nopReporter struct{ logs []string }
 
 func (n *nopReporter) Progress(string, int)  {}
@@ -61,7 +65,8 @@ func TestHealthValidatesAndInspects(t *testing.T) {
 
 func TestCapabilitiesAreSorted(t *testing.T) {
 	caps := Default(fakeDocker{}).Capabilities()
-	if len(caps) != 2 || caps[0] != "environment.health@1" || caps[1] != "pod.reconcile@1" {
+	want := "environment.drush@1 environment.ensure@1 environment.health@1 environment.start@1 environment.stop@1 pod.reconcile@1 resources.remove@1"
+	if strings.Join(caps, " ") != want {
 		t.Fatal(caps)
 	}
 }

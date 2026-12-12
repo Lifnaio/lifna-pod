@@ -3,6 +3,7 @@
 package ops
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,9 +22,17 @@ type Reporter interface {
 // Handler runs one operation and returns a JSON-able result.
 type Handler func(ctx context.Context, params json.RawMessage, r Reporter) (map[string]any, error)
 
-// Docker runs the docker CLI. Tests replace it.
+// ExecResult is a finished docker command whose exit code matters to the caller.
+type ExecResult struct {
+	Stdout   []byte
+	Stderr   []byte
+	ExitCode int
+}
+
+// Docker runs the docker CLI. Tests replace it. Run fails on a non-zero exit; Exec reports it.
 type Docker interface {
 	Run(ctx context.Context, args ...string) ([]byte, error)
+	Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error)
 }
 
 // CLI is the real docker binary.
@@ -46,6 +55,28 @@ func (c CLI) Run(ctx context.Context, args ...string) ([]byte, error) {
 	return out, nil
 }
 
+// Exec runs docker with optional stdin and returns the exit code instead of failing on it.
+func (c CLI) Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error) {
+	bin := c.Binary
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	res := ExecResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
+	if ee, ok := err.(*exec.ExitError); ok {
+		res.ExitCode = ee.ExitCode()
+		return res, nil
+	}
+	return res, err
+}
+
 // Registry maps "operation@version" to its handler.
 type Registry map[string]Handler
 
@@ -64,6 +95,11 @@ func Default(d Docker) Registry {
 	return Registry{
 		"pod.reconcile@1":      reconcile(d),
 		"environment.health@1": environmentHealth(d),
+		"environment.ensure@1": environmentEnsure(d),
+		"environment.start@1":  environmentStart(d),
+		"environment.stop@1":   environmentStop(d),
+		"environment.drush@1":  environmentDrush(d),
+		"resources.remove@1":   resourcesRemove(d),
 	}
 }
 
@@ -105,6 +141,7 @@ func environmentHealth(d Docker) Handler {
 	return func(ctx context.Context, raw json.RawMessage, r Reporter) (map[string]any, error) {
 		var p struct {
 			Container string `json:"container"`
+			HTTP      bool   `json:"http"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || !containerName.MatchString(p.Container) {
 			return nil, fmt.Errorf("params.container must match %s", containerName)
@@ -133,7 +170,12 @@ func environmentHealth(d Docker) Handler {
 		if info.State.Health != nil {
 			health = info.State.Health.Status
 		}
-		return map[string]any{"exists": true, "running": info.State.Running, "status": info.State.Status, "health": health}, nil
+		res := map[string]any{"exists": true, "running": info.State.Running, "status": info.State.Status, "health": health}
+		if p.HTTP && info.State.Running {
+			r.Progress("http", 60)
+			res["http_status"] = httpStatus(ctx, d, p.Container)
+		}
+		return res, nil
 	}
 }
 
