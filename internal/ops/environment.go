@@ -24,12 +24,24 @@ var (
 	envKey      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 	siteSlug    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,80}$`)
 	docrootPath = regexp.MustCompile(`^/var/www/html(/[A-Za-z0-9._-]+)*$`)
+	memoryLimit = regexp.MustCompile(`^[1-9][0-9]{0,5}[kmg]$`)
 )
 
 type redisSpec struct {
 	Container string `json:"container"`
 	Image     string `json:"image"`
 	Password  string `json:"password"`
+}
+
+// meilisearchSpec is the environment's own search sidecar. Enabled=false asks for it, and its
+// index volume, to be removed, so Core sends the names either way.
+type meilisearchSpec struct {
+	Enabled   bool              `json:"enabled"`
+	Container string            `json:"container"`
+	Volume    string            `json:"volume"`
+	Image     string            `json:"image"`
+	Memory    string            `json:"memory"`
+	Env       map[string]string `json:"env"`
 }
 
 type envSpec struct {
@@ -42,6 +54,7 @@ type envSpec struct {
 	Env         map[string]string `json:"env"`
 	SettingsPHP string            `json:"settings_php"`
 	Redis       *redisSpec        `json:"redis"`
+	Meilisearch *meilisearchSpec  `json:"meilisearch"`
 	WaitSeconds int               `json:"wait_seconds"`
 }
 
@@ -63,6 +76,11 @@ func (s *envSpec) validate(needImage bool) error {
 	if s.Redis != nil {
 		if s.Redis.Container != "lifna-"+s.Site+"-redis" || !imageRef.MatchString(s.Redis.Image) || len(s.Redis.Password) < 16 || strings.ContainsAny(s.Redis.Password, "\r\n\x00") {
 			return errors.New("params.redis needs container lifna-<site>-redis, a valid image and a password of 16+ characters")
+		}
+	}
+	if s.Meilisearch != nil {
+		if err := s.Meilisearch.validate(s); err != nil {
+			return err
 		}
 	}
 	if s.WaitSeconds <= 0 || s.WaitSeconds > 3600 {
@@ -98,6 +116,34 @@ func (s *envSpec) validate(needImage bool) error {
 		if strings.ContainsAny(v, "\r\n\x00") {
 			return fmt.Errorf("environment variable %s has a multi-line value, which Pods do not support yet", k)
 		}
+	}
+	return nil
+}
+
+func (m *meilisearchSpec) validate(s *envSpec) error {
+	if m.Container != s.Container+"-meilisearch" {
+		return fmt.Errorf("params.meilisearch.container must be %s-meilisearch", s.Container)
+	}
+	if !volumeName.MatchString(m.Volume) || !strings.HasPrefix(m.Volume, "lifna-"+s.Site+"-") || !strings.HasSuffix(m.Volume, "-meilisearch-data") {
+		return fmt.Errorf("params.meilisearch.volume must be lifna-%s-…-meilisearch-data", s.Site)
+	}
+	if !m.Enabled {
+		return nil
+	}
+	if !imageRef.MatchString(m.Image) {
+		return errors.New("params.meilisearch.image is not a valid image reference")
+	}
+	if !memoryLimit.MatchString(m.Memory) {
+		return errors.New("params.meilisearch.memory must look like 512m or 1g")
+	}
+	// Only Meilisearch's own settings, so a job can't smuggle other variables into the sidecar.
+	for k, v := range m.Env {
+		if !strings.HasPrefix(k, "MEILI_") || !envKey.MatchString(k) || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("params.meilisearch.env: %q is not allowed", k)
+		}
+	}
+	if len(m.Env["MEILI_MASTER_KEY"]) < 16 {
+		return errors.New("params.meilisearch.env needs a MEILI_MASTER_KEY of 16+ characters")
 	}
 	return nil
 }
@@ -207,6 +253,54 @@ func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 			"--network", s.Network, "--env-file", path,
 			"--label", "lifna.site="+s.Site, "--label", "lifna.role=redis", "--label", "lifna.redis_auth=1",
 			s.Redis.Image, "sh", "-c", `exec redis-server --requirepass "$LIFNA_REDIS_PASSWORD"`)
+		return err
+	})
+}
+
+// ensureMeilisearch runs, or removes, the environment's Meilisearch. It publishes no port: only
+// containers on the site's network can reach it, and they still need the master key.
+func ensureMeilisearch(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
+	m := s.Meilisearch
+	if m == nil {
+		return nil
+	}
+	labels, exists, err := inspectLabels(ctx, d, m.Container)
+	if err != nil {
+		return err
+	}
+	if exists && labels["lifna.site"] != s.Site {
+		return fmt.Errorf("%s exists but is not a Lifna container for site %s", m.Container, s.Site)
+	}
+	if !m.Enabled {
+		if exists {
+			if _, err := d.Run(ctx, "rm", "-f", m.Container); err != nil {
+				return err
+			}
+			r.Log("info", "removed "+m.Container)
+		}
+		if _, err := d.Run(ctx, "volume", "rm", "-f", m.Volume); err != nil && !isNoSuch(err) {
+			return err
+		}
+		return nil
+	}
+	if exists && labels["lifna.meilisearch_image"] == m.Image {
+		_, err := d.Run(ctx, "start", m.Container)
+		return err
+	}
+	if exists {
+		r.Log("info", "replacing "+m.Container+" to change its image")
+		if _, err := d.Run(ctx, "rm", "-f", m.Container); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Run(ctx, "volume", "create", "--label", "lifna.site="+s.Site, m.Volume); err != nil {
+		return err
+	}
+	return withEnvFile(m.Env, func(path string) error {
+		_, err := d.Run(ctx, "run", "-d", "--name", m.Container, "--restart", "unless-stopped",
+			"--network", s.Network, "--memory", m.Memory, "--env-file", path,
+			"--label", "lifna.site="+s.Site, "--label", "lifna.role=meilisearch", "--label", "lifna.meilisearch_image="+m.Image,
+			"-v", m.Volume+":/meili_data", m.Image)
 		return err
 	})
 }
@@ -358,6 +452,9 @@ func environmentEnsure(d Docker) Handler {
 		if err := ensureRedis(ctx, d, s, r); err != nil {
 			return nil, err
 		}
+		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
+			return nil, err
+		}
 		if _, err := d.Run(ctx, "rm", "-f", s.Container); err != nil && !isNoSuch(err) {
 			return nil, err
 		}
@@ -404,6 +501,9 @@ func environmentStart(d Docker) Handler {
 		if err := ensureRedis(ctx, d, s, r); err != nil {
 			return nil, err
 		}
+		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
+			return nil, err
+		}
 		r.Progress("start container", 20)
 		if _, err := d.Run(ctx, "start", s.Container); err != nil {
 			return nil, err
@@ -427,6 +527,13 @@ func environmentStop(d Docker) Handler {
 		}
 		if _, err := d.Run(ctx, "stop", s.Container); err != nil {
 			return nil, err
+		}
+		// A stopped environment shouldn't keep its search engine's memory reserved.
+		search := s.Container + "-meilisearch"
+		if exists, err := ownedBy(ctx, d, search, s.Site); err == nil && exists {
+			if _, err := d.Run(ctx, "stop", search); err != nil {
+				return nil, err
+			}
 		}
 		return map[string]any{"stopped": true, "existed": true}, nil
 	}

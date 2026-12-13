@@ -150,6 +150,31 @@ func TestEnsureRefusesUnsafeParams(t *testing.T) {
 		"short redis password": func(p map[string]any) {
 			p["redis"] = map[string]string{"container": "lifna-acme-redis", "image": "redis:7", "password": "short"}
 		},
+		"meilisearch for another env": func(p map[string]any) {
+			m := meiliParams(true)
+			m["container"] = "lifna-acme-other-meilisearch"
+			p["meilisearch"] = m
+		},
+		"meilisearch volume of another site": func(p map[string]any) {
+			m := meiliParams(false)
+			m["volume"] = "lifna-other-main-7-meilisearch-data"
+			p["meilisearch"] = m
+		},
+		"meilisearch extra env": func(p map[string]any) {
+			m := meiliParams(true)
+			m["env"].(map[string]string)["LD_PRELOAD"] = "/tmp/x.so"
+			p["meilisearch"] = m
+		},
+		"meilisearch short key": func(p map[string]any) {
+			m := meiliParams(true)
+			m["env"].(map[string]string)["MEILI_MASTER_KEY"] = "short"
+			p["meilisearch"] = m
+		},
+		"meilisearch memory flag": func(p map[string]any) {
+			m := meiliParams(true)
+			m["memory"] = "--privileged"
+			p["meilisearch"] = m
+		},
 	}
 	for name, mutate := range cases {
 		d := newScript()
@@ -243,5 +268,84 @@ func TestDrushReturnsExitCodeAndOutput(t *testing.T) {
 	}
 	if _, err := Default(d)["environment.drush@1"](context.Background(), json.RawMessage(`{"site":"acme","container":"lifna-other-main","command":"st"}`), &nopReporter{}); err == nil {
 		t.Fatal("expected cross-site drush to be refused")
+	}
+}
+
+func meiliParams(enabled bool) map[string]any {
+	m := map[string]any{
+		"enabled":   enabled,
+		"container": "lifna-acme-main-meilisearch",
+		"volume":    "lifna-acme-main-7-meilisearch-data",
+	}
+	if enabled {
+		m["image"] = "getmeili/meilisearch:v1.60.1"
+		m["memory"] = "512m"
+		m["env"] = map[string]string{"MEILI_ENV": "production", "MEILI_MASTER_KEY": "meili-master-key-0123456789"}
+	}
+	return m
+}
+
+func TestEnsureRunsPrivateMeilisearchWithKeyInEnvFile(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	params := ensureParams(t, func(p map[string]any) { p["meilisearch"] = meiliParams(true) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("volume create --label lifna.site=acme lifna-acme-main-7-meilisearch-data") {
+		t.Fatalf("no index volume: %v", d.calls)
+	}
+	var run string
+	for _, c := range d.calls {
+		if strings.HasPrefix(c, "run -d --name lifna-acme-main-meilisearch ") {
+			run = c
+		}
+	}
+	if !strings.Contains(run, "--network lifna-acme-net --memory 512m") || !strings.Contains(run, "-v lifna-acme-main-7-meilisearch-data:/meili_data getmeili/meilisearch:v1.60.1") {
+		t.Fatalf("meilisearch run %q", run)
+	}
+	if strings.Contains(run, " -p ") || strings.Contains(run, "--publish") || strings.Contains(run, "meili-master-key") {
+		t.Fatalf("meilisearch must not publish ports or carry its key in args: %q", run)
+	}
+	if !strings.Contains(d.envFile, "MEILI_MASTER_KEY=meili-master-key-0123456789\n") {
+		t.Fatalf("env file %q", d.envFile)
+	}
+}
+
+func TestEnsureKeepsMeilisearchOnTheSameImage(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels["lifna-acme-main-meilisearch"] = `{"lifna.site":"acme","lifna.meilisearch_image":"getmeili/meilisearch:v1.60.1"}`
+	params := ensureParams(t, func(p map[string]any) { p["meilisearch"] = meiliParams(true) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("start lifna-acme-main-meilisearch") || d.called("rm -f lifna-acme-main-meilisearch") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestEnsureRemovesMeilisearchWhenTurnedOff(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels["lifna-acme-main-meilisearch"] = `{"lifna.site":"acme"}`
+	params := ensureParams(t, func(p map[string]any) { p["meilisearch"] = meiliParams(false) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("rm -f lifna-acme-main-meilisearch") || !d.called("volume rm -f lifna-acme-main-7-meilisearch-data") || d.called("run -d --name lifna-acme-main-meilisearch") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestStopAlsoStopsMeilisearch(t *testing.T) {
+	d := newScript()
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.labels["lifna-acme-main-meilisearch"] = `{"lifna.site":"acme"}`
+	if _, err := Default(d)["environment.stop@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("stop lifna-acme-main-meilisearch") {
+		t.Fatalf("calls %v", d.calls)
 	}
 }
