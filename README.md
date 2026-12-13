@@ -18,8 +18,8 @@ This is an early release. The agent enrols with Core, reports health and capacit
 | Operation | What it does |
 |---|---|
 | `pod.reconcile@1` | Lists the Lifna containers on the server. |
-| `environment.ensure@1` | Creates or recreates an environment container, its volume and its password-protected Redis sidecar, writes `lifna.settings.php` and waits until it is healthy. |
-| `environment.start@1` / `environment.stop@1` | Starts or stops an existing environment. |
+| `environment.ensure@1` | Creates or recreates an environment container, its volume, its password-protected Redis sidecar and, when the site has it, the environment's own Meilisearch (no published port, master key passed in an env file, memory-limited, index on its own volume), writes `lifna.settings.php` and waits until it is healthy. |
+| `environment.start@1` / `environment.stop@1` | Starts or stops an existing environment. Stopping also stops its Meilisearch. |
 | `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. |
 | `environment.drush@1` | Runs a drush command inside the environment's own container as `www-data`. |
 | `resources.remove@1` | Removes containers and volumes of one site. |
