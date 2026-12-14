@@ -25,6 +25,14 @@ var (
 	siteSlug    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,80}$`)
 	docrootPath = regexp.MustCompile(`^/var/www/html(/[A-Za-z0-9._-]+)*$`)
 	memoryLimit = regexp.MustCompile(`^[1-9][0-9]{0,5}[kmg]$`)
+	acmeEmail   = regexp.MustCompile(`^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$`)
+)
+
+// RouterContainer is the Pod's one public entry point: Traefik on ports 80 and 443, routing by
+// the traefik.* labels Core sets on each environment and getting certificates from Let's Encrypt.
+const (
+	RouterContainer = "lifna-router"
+	routerVolume    = "lifna-router-acme"
 )
 
 type redisSpec struct {
@@ -44,6 +52,12 @@ type meilisearchSpec struct {
 	Env       map[string]string `json:"env"`
 }
 
+// routingSpec asks the Pod to serve the environment publicly through its router.
+type routingSpec struct {
+	Image     string `json:"image"`
+	ACMEEmail string `json:"acme_email"`
+}
+
 type envSpec struct {
 	Site        string            `json:"site"`
 	Container   string            `json:"container"`
@@ -55,6 +69,7 @@ type envSpec struct {
 	SettingsPHP string            `json:"settings_php"`
 	Redis       *redisSpec        `json:"redis"`
 	Meilisearch *meilisearchSpec  `json:"meilisearch"`
+	Routing     *routingSpec      `json:"routing"`
 	WaitSeconds int               `json:"wait_seconds"`
 }
 
@@ -81,6 +96,11 @@ func (s *envSpec) validate(needImage bool) error {
 	if s.Meilisearch != nil {
 		if err := s.Meilisearch.validate(s); err != nil {
 			return err
+		}
+	}
+	if s.Routing != nil {
+		if !imageRef.MatchString(s.Routing.Image) || !acmeEmail.MatchString(s.Routing.ACMEEmail) {
+			return errors.New("params.routing needs a valid image and acme_email")
 		}
 	}
 	if s.WaitSeconds <= 0 || s.WaitSeconds > 3600 {
@@ -225,6 +245,61 @@ func ensureNetwork(ctx context.Context, d Docker, name string) error {
 	}
 	_, err := d.Run(ctx, "network", "create", "--label", "lifna.role=site-network", name)
 	return err
+}
+
+// ensureRouter starts the Pod's Traefik if it isn't running and joins it to the site's network,
+// so it can reach the environment without sites sharing a network with each other.
+func ensureRouter(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
+	if s.Routing == nil {
+		return nil
+	}
+	labels, exists, err := inspectLabels(ctx, d, RouterContainer)
+	if err != nil {
+		return err
+	}
+	if exists && labels["lifna.role"] != "router" {
+		return fmt.Errorf("%s exists but is not the Lifna router", RouterContainer)
+	}
+	if exists && labels["lifna.router_image"] != s.Routing.Image {
+		r.Log("info", "replacing the router to change its image")
+		if _, err := d.Run(ctx, "rm", "-f", RouterContainer); err != nil {
+			return err
+		}
+		exists = false
+	}
+	if exists {
+		if _, err := d.Run(ctx, "start", RouterContainer); err != nil {
+			return err
+		}
+	} else {
+		if _, err := d.Run(ctx, "volume", "create", "--label", "lifna.role=router", routerVolume); err != nil {
+			return err
+		}
+		_, err := d.Run(ctx, "run", "-d", "--name", RouterContainer, "--restart", "unless-stopped",
+			"--label", "lifna.role=router", "--label", "lifna.router_image="+s.Routing.Image,
+			"-p", "80:80", "-p", "443:443",
+			"-v", "/var/run/docker.sock:/var/run/docker.sock:ro", "-v", routerVolume+":/letsencrypt",
+			s.Routing.Image,
+			"--providers.docker=true",
+			"--providers.docker.exposedbydefault=false",
+			// Only Lifna environments get routes, never other containers on the host.
+			"--providers.docker.constraints=LabelRegex(`lifna.site`, `.+`)",
+			"--entrypoints.web.address=:80",
+			"--entrypoints.web.http.redirections.entrypoint.to=websecure",
+			"--entrypoints.web.http.redirections.entrypoint.scheme=https",
+			"--entrypoints.websecure.address=:443",
+			"--certificatesresolvers.letsencrypt.acme.email="+s.Routing.ACMEEmail,
+			"--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json",
+			"--certificatesresolvers.letsencrypt.acme.tlschallenge=true")
+		if err != nil {
+			return fmt.Errorf("starting the router: %w", err)
+		}
+		r.Log("info", "started "+RouterContainer)
+	}
+	if _, err := d.Run(ctx, "network", "connect", s.Network, RouterContainer); err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+		return fmt.Errorf("joining the router to %s: %w", s.Network, err)
+	}
+	return nil
 }
 
 func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
@@ -455,6 +530,13 @@ func environmentEnsure(d Docker) Handler {
 		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
 			return nil, err
 		}
+		if err := ensureRouter(ctx, d, s, r); err != nil {
+			return nil, err
+		}
+		if s.Routing != nil {
+			// The router sits on several site networks; this tells it which one reaches this container.
+			s.Labels["traefik.docker.network"] = s.Network
+		}
 		if _, err := d.Run(ctx, "rm", "-f", s.Container); err != nil && !isNoSuch(err) {
 			return nil, err
 		}
@@ -502,6 +584,9 @@ func environmentStart(d Docker) Handler {
 			return nil, err
 		}
 		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
+			return nil, err
+		}
+		if err := ensureRouter(ctx, d, s, r); err != nil {
 			return nil, err
 		}
 		r.Progress("start container", 20)
