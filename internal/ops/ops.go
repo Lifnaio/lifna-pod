@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -92,7 +93,7 @@ func (r Registry) Capabilities() []string {
 
 // Default returns the operations this build supports.
 func Default(d Docker) Registry {
-	return Registry{
+	reg := Registry{
 		"pod.reconcile@1":      reconcile(d),
 		"environment.health@1": environmentHealth(d),
 		"environment.ensure@1": environmentEnsure(d),
@@ -101,6 +102,13 @@ func Default(d Docker) Registry {
 		"environment.drush@1":  environmentDrush(d),
 		"resources.remove@1":   resourcesRemove(d),
 	}
+	if sd, ok := d.(StreamDocker); ok {
+		// No overall timeout: large archives take a while, and the job's own deadline stops them.
+		client := &http.Client{Transport: http.DefaultTransport}
+		reg["environment.backup@1"] = environmentBackup(sd, client)
+		reg["environment.restore@1"] = environmentRestore(sd, client)
+	}
+	return reg
 }
 
 var containerName = regexp.MustCompile(`^lifna-[a-z0-9][a-z0-9-]{0,100}$`)

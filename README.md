@@ -2,7 +2,7 @@
 
 The Lifna Pod agent runs on a server that hosts websites and takes orders from Lifna Core. It works with a self-hosted Core or with Lifna Cloud, and the same agent runs on Hetzner or any Ubuntu server with root and Docker.
 
-This is an early release. The agent enrols with Core, reports health and capacity, and runs a small set of signed site operations (below). Backups, git deploys and the web shell come in later releases.
+This is an early release. The agent enrols with Core, reports health and capacity, and runs a small set of signed site operations (below). Git deploys and the web shell come in later releases.
 
 ## How it talks to Core
 
@@ -23,6 +23,12 @@ This is an early release. The agent enrols with Core, reports health and capacit
 | `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. |
 | `environment.drush@1` | Runs a drush command inside the environment's own container as `www-data`. |
 | `resources.remove@1` | Removes containers and volumes of one site. |
+| `environment.backup@1` | Takes a consistent copy of the environment's SQLite database (SQLite's online backup) and a tarball of `sites/default/files`, encrypts both on the Pod and uploads them to presigned object storage URLs Core hands over. |
+| `environment.restore@1` | Downloads a backup from presigned URLs, checks its SHA-256, decrypts it and checks the gzip stream, and only then replaces the database and files. |
+
+## Backups
+
+Backups never pass through Core and the Pod never holds storage credentials. For each backup Core sends a short-lived presigned upload URL per archive and a key that only opens that one backup, derived from Core's `LIFNA_BACKUP_ENCRYPTION_KEY`. Archives are encrypted before they leave the server, in libsodium's secretstream format (XChaCha20-Poly1305, 1 MiB chunks) with a `LIFNA-BK2` header that carries the backup's key id, so Core reads them with PHP's sodium functions and a truncated or altered archive is refused. Presigned query strings are kept out of errors sent back to Core.
 
 Each site gets its own Docker network (`lifna-<site>-net`), so sites that share a Pod cannot reach each other's containers. Every operation checks names against the site they belong to and the `lifna.site` label on existing containers, so a job can't touch another site's or a non-Lifna workload. Images, labels and environment variable names are validated, only `lifna.*` and `traefik.*` labels are allowed, and environment values go to Docker through a 0600 env file, never the process list. Multi-line environment values are refused for now.
 

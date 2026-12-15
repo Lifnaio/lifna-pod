@@ -1,0 +1,287 @@
+package ops
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/lifnaio/lifna-pod/internal/sealed"
+)
+
+// streamDocker adds streaming to scriptDocker: archive commands print fixed gzip payloads and
+// restore commands record what they were fed.
+type streamDocker struct {
+	*scriptDocker
+	dbPath   string
+	payload  map[string][]byte
+	restored map[string][]byte
+}
+
+func newStreamDocker() *streamDocker {
+	s := newScript()
+	s.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	return &streamDocker{
+		scriptDocker: s,
+		dbPath:       "/var/www/html/db/drupal.sqlite",
+		payload:      map[string][]byte{"db": gz([]byte("SQLite format 3\x00 tables")), "files": tgz("files/logo.png", "png")},
+		restored:     map[string][]byte{},
+	}
+}
+
+func (s *streamDocker) Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error) {
+	if strings.Contains(strings.Join(args, " "), "SQLite format 3") {
+		s.calls = append(s.calls, strings.Join(args[:4], " ")+" sqlite-probe")
+		return ExecResult{Stdout: []byte(s.dbPath)}, nil
+	}
+	return s.scriptDocker.Exec(ctx, stdin, args...)
+}
+
+func (s *streamDocker) Stream(_ context.Context, stdin io.Reader, stdout io.Writer, args ...string) (int, string, error) {
+	joined := strings.Join(args, " ")
+	s.calls = append(s.calls, joined)
+	kind := "files"
+	if strings.Contains(joined, "sqlite") {
+		kind = "db"
+	}
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		s.restored[kind] = b
+		return 0, "", nil
+	}
+	_, err := stdout.Write(s.payload[kind])
+	return 0, "", err
+}
+
+func gz(b []byte) []byte {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, _ = w.Write(b)
+	_ = w.Close()
+	return buf.Bytes()
+}
+
+func tgz(name, body string) []byte {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write([]byte(body))
+	_ = tw.Close()
+	return gz(buf.Bytes())
+}
+
+// bucket is a tiny object store standing in for presigned S3 URLs.
+type bucket struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	headers map[string]string
+}
+
+func newBucket(t *testing.T) (*bucket, *httptest.Server) {
+	b := &bucket{objects: map[string][]byte{}, headers: map[string]string{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			if r.URL.Query().Get("X-Amz-Signature") != "sig" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			b.objects[r.URL.Path] = body
+			b.headers[r.URL.Path] = r.Header.Get("Content-Type")
+		case http.MethodGet:
+			body, ok := b.objects[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(body)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return b, srv
+}
+
+func backupKey(t *testing.T) []byte {
+	k := make([]byte, sealed.KeySize)
+	_, _ = rand.Read(k)
+	return k
+}
+
+func backupParamsJSON(srv *httptest.Server, key []byte, mutate func(map[string]any)) json.RawMessage {
+	p := map[string]any{
+		"site":      "acme",
+		"container": "lifna-acme-main",
+		"key":       base64.StdEncoding.EncodeToString(key),
+		"key_id":    41,
+		"uploads": map[string]any{
+			"db":    map[string]any{"url": srv.URL + "/b/41/db.enc?X-Amz-Signature=sig", "headers": map[string]string{"Content-Type": "application/octet-stream"}},
+			"files": map[string]any{"url": srv.URL + "/b/41/files.enc?X-Amz-Signature=sig", "headers": []string{}},
+		},
+	}
+	if mutate != nil {
+		mutate(p)
+	}
+	raw, _ := json.Marshal(p)
+	return raw
+}
+
+func TestBackupUploadsEncryptedArchivesOnly(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+
+	res, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"db", "files"} {
+		obj := store.objects["/b/41/"+kind+".enc"]
+		if !bytes.HasPrefix(obj, []byte(sealed.Magic)) || bytes.Contains(obj, []byte("SQLite format 3")) {
+			t.Fatalf("%s object is not sealed", kind)
+		}
+		var plain bytes.Buffer
+		if err := sealed.Decrypt(&plain, bytes.NewReader(obj), key, 41); err != nil || !bytes.Equal(plain.Bytes(), d.payload[kind]) {
+			t.Fatalf("%s does not decrypt to the archive: %v", kind, err)
+		}
+		sum := sha256.Sum256(obj)
+		meta := res[kind].(map[string]any)
+		if meta["sha256"] != hex.EncodeToString(sum[:]) || meta["bytes"] != int64(len(obj)) {
+			t.Fatalf("%s result %v", kind, meta)
+		}
+	}
+	if store.headers["/b/41/db.enc"] != "application/octet-stream" {
+		t.Fatal("signed headers not sent")
+	}
+	if !d.called("exec -u www-data lifna-acme-main sh -c") || res["database_path"] != d.dbPath {
+		t.Fatalf("calls %v result %v", d.calls, res)
+	}
+}
+
+func TestBackupRefusesUnsafeParams(t *testing.T) {
+	d := newStreamDocker()
+	_, srv := newBucket(t)
+	cases := map[string]func(map[string]any){
+		"other site container": func(p map[string]any) { p["container"] = "lifna-other-main" },
+		"short key":            func(p map[string]any) { p["key"] = base64.StdEncoding.EncodeToString([]byte("short")) },
+		"no key id":            func(p map[string]any) { p["key_id"] = 0 },
+		"plain http": func(p map[string]any) {
+			p["uploads"].(map[string]any)["db"] = map[string]any{"url": "http://storage.example.com/x"}
+		},
+		"missing files": func(p map[string]any) { delete(p["uploads"].(map[string]any), "files") },
+		"host header": func(p map[string]any) {
+			p["uploads"].(map[string]any)["db"] = map[string]any{"url": srv.URL + "/x", "headers": map[string]string{"Host": "evil"}}
+		},
+	}
+	for name, mutate := range cases {
+		if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), mutate), &nopReporter{}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if len(d.restored) != 0 {
+		t.Fatal("touched a container")
+	}
+}
+
+func TestBackupRefusesAContainerOfAnotherSite(t *testing.T) {
+	d := newStreamDocker()
+	d.labels["lifna-acme-main"] = `{"lifna.site":"other"}`
+	_, srv := newBucket(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{}); err == nil {
+		t.Fatal("backed up another site's container")
+	}
+}
+
+func TestBackupFailsWhenStorageRefusesAndKeepsTheURLOutOfTheError(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	_, srv := newBucket(t)
+	params := backupParamsJSON(srv, backupKey(t), func(p map[string]any) {
+		p["uploads"].(map[string]any)["db"] = map[string]any{"url": srv.URL + "/b/41/db.enc?X-Amz-Signature=wrong"}
+	})
+	_, err := environmentBackup(d, srv.Client())(context.Background(), params, &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "Signature") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func restoreParams(srv *httptest.Server, store *bucket, key []byte, mutate func(map[string]any)) json.RawMessage {
+	downloads := map[string]any{}
+	for _, kind := range []string{"db", "files"} {
+		sum := sha256.Sum256(store.objects["/b/41/"+kind+".enc"])
+		downloads[kind] = map[string]any{"url": srv.URL + "/b/41/" + kind + ".enc?X-Amz-Signature=get", "sha256": hex.EncodeToString(sum[:])}
+	}
+	p := map[string]any{"site": "acme", "container": "lifna-acme-main", "key": base64.StdEncoding.EncodeToString(key), "key_id": 41, "downloads": downloads}
+	if mutate != nil {
+		mutate(p)
+	}
+	raw, _ := json.Marshal(p)
+	return raw
+}
+
+func TestRestorePutsBackTheBackedUpArchives(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := environmentRestore(d, srv.Client())(context.Background(), restoreParams(srv, store, key, nil), &nopReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["restored"] != true || !bytes.Equal(d.restored["db"], d.payload["db"]) || !bytes.Equal(d.restored["files"], d.payload["files"]) {
+		t.Fatalf("restore fed %v", d.restored)
+	}
+	if !d.called("exec -i -u root lifna-acme-main sh -c") || !d.called("exec -i -u www-data lifna-acme-main sh -c") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestRestoreChecksEverythingBeforeTouchingTheSite(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+
+	params := restoreParams(srv, store, key, nil)
+	store.objects["/b/41/files.enc"][60] ^= 1
+	if _, err := environmentRestore(d, srv.Client())(context.Background(), params, &nopReporter{}); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("tampered download: %v", err)
+	}
+	if _, err := environmentRestore(d, srv.Client())(context.Background(), restoreParams(srv, store, key, func(p map[string]any) { p["key_id"] = 42 }), &nopReporter{}); err == nil || !strings.Contains(err.Error(), "another backup") {
+		t.Fatal("restored with the wrong key id")
+	}
+	if len(d.restored) != 0 {
+		t.Fatalf("site was touched: %v", d.restored)
+	}
+}
+
+func TestDefaultAdvertisesBackupsOnlyWhenDockerCanStream(t *testing.T) {
+	if _, ok := Default(newScript())["environment.backup@1"]; ok {
+		t.Fatal("advertised backups without streaming")
+	}
+	caps := Default(CLI{}).Capabilities()
+	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.drush@1,environment.ensure@1,environment.health@1,environment.restore@1") {
+		t.Fatalf("caps %v", caps)
+	}
+}
