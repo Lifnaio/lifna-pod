@@ -61,6 +61,12 @@ func (s *scriptDocker) Exec(_ context.Context, stdin []byte, args ...string) (Ex
 	if stdin != nil {
 		s.stdin = string(stdin)
 	}
+	for i, a := range args {
+		if a == "--env-file" {
+			b, _ := os.ReadFile(args[i+1])
+			s.envFile += string(b)
+		}
+	}
 	joined := strings.Join(args, " ")
 	switch {
 	case strings.Contains(joined, "composer_docroot"):
@@ -414,5 +420,45 @@ func TestEnsureWithoutRoutingLeavesTheRouterAlone(t *testing.T) {
 	}
 	if d.called("run -d --name lifna-router") || d.called("network connect") {
 		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestEnsureMountsTheGitMirrorReadOnlyWithoutCredentials(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	params := ensureParams(t, func(p map[string]any) {
+		p["git"] = map[string]string{"mirror_volume": "lifna-acme-main-7-git", "url": "https://github.com/acme/site.git", "branch": "main"}
+	})
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("run -d --name lifna-acme-main") || !strings.Contains(strings.Join(d.calls, "\n"), "-v lifna-acme-main-7-git:/var/lib/lifna-git:ro") {
+		t.Fatalf("mirror not mounted read-only: %v", d.calls)
+	}
+	for _, want := range []string{"LIFNA_GIT_MIRROR=/var/lib/lifna-git\n", "LIFNA_GIT_URL=https://github.com/acme/site.git\n", "LIFNA_GIT_BRANCH=main\n"} {
+		if !strings.Contains(d.envFile, want) {
+			t.Fatalf("env file %q lacks %q", d.envFile, want)
+		}
+	}
+}
+
+func TestEnsureRefusesUnsafeGitParams(t *testing.T) {
+	cases := map[string]map[string]string{
+		"another site's mirror": {"mirror_volume": "lifna-other-main-git", "url": "https://github.com/a/b.git", "branch": "main"},
+		"tenant volume":         {"mirror_volume": "lifna-acme-main-7-data", "url": "https://github.com/a/b.git", "branch": "main"},
+		"credentials in url":    {"mirror_volume": "lifna-acme-main-git", "url": "https://user:pw@github.com/a/b.git", "branch": "main"},
+		"local path":            {"mirror_volume": "lifna-acme-main-git", "url": "file:///etc", "branch": "main"},
+		"option as branch":      {"mirror_volume": "lifna-acme-main-git", "url": "https://github.com/a/b.git", "branch": "--upload-pack=x"},
+		"dotdot branch":         {"mirror_volume": "lifna-acme-main-git", "url": "https://github.com/a/b.git", "branch": "a/../b"},
+	}
+	for name, git := range cases {
+		d := newScript()
+		params := ensureParams(t, func(p map[string]any) { p["git"] = git })
+		if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err == nil {
+			t.Errorf("%s: expected refusal", name)
+		}
+		if d.called("run") {
+			t.Errorf("%s: ran a container before validating", name)
+		}
 	}
 }

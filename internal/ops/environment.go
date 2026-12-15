@@ -70,6 +70,7 @@ type envSpec struct {
 	Redis       *redisSpec        `json:"redis"`
 	Meilisearch *meilisearchSpec  `json:"meilisearch"`
 	Routing     *routingSpec      `json:"routing"`
+	Git         *gitSpec          `json:"git"`
 	WaitSeconds int               `json:"wait_seconds"`
 }
 
@@ -101,6 +102,11 @@ func (s *envSpec) validate(needImage bool) error {
 	if s.Routing != nil {
 		if !imageRef.MatchString(s.Routing.Image) || !acmeEmail.MatchString(s.Routing.ACMEEmail) {
 			return errors.New("params.routing needs a valid image and acme_email")
+		}
+	}
+	if s.Git != nil {
+		if err := s.Git.validate(s.Site); err != nil {
+			return err
 		}
 	}
 	if s.WaitSeconds <= 0 || s.WaitSeconds > 3600 {
@@ -552,7 +558,20 @@ func environmentEnsure(d Docker) Handler {
 			args = append(args, "--label", k+"="+s.Labels[k])
 		}
 		args = append(args, "-v", s.Volume+":/var/www/html")
-		err = withEnvFile(s.Env, func(path string) error {
+		vars := s.Env
+		if s.Git != nil {
+			// The entrypoint clones from the read-only mirror on first boot, so no git
+			// credential ever exists in the tenant container.
+			args = append(args, "-v", s.Git.MirrorVolume+":"+MirrorPath+":ro")
+			vars = make(map[string]string, len(s.Env)+3)
+			for k, v := range s.Env {
+				vars[k] = v
+			}
+			vars["LIFNA_GIT_MIRROR"] = MirrorPath
+			vars["LIFNA_GIT_URL"] = s.Git.URL
+			vars["LIFNA_GIT_BRANCH"] = s.Git.Branch
+		}
+		err = withEnvFile(vars, func(path string) error {
 			_, err := d.Run(ctx, append(args, "--env-file", path, s.Image)...)
 			return err
 		})
