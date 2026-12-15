@@ -129,7 +129,7 @@ func backupParamsJSON(srv *httptest.Server, key []byte, mutate func(map[string]a
 		"key_id":    41,
 		"uploads": map[string]any{
 			"db":    map[string]any{"url": srv.URL + "/b/41/db.enc?X-Amz-Signature=sig", "headers": map[string]string{"Content-Type": "application/octet-stream"}},
-			"files": map[string]any{"url": srv.URL + "/b/41/files.enc?X-Amz-Signature=sig"},
+			"files": map[string]any{"url": srv.URL + "/b/41/files.enc?X-Amz-Signature=sig", "headers": []string{}},
 		},
 	}
 	if mutate != nil {

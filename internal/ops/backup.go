@@ -73,9 +73,20 @@ var (
 var archiveKinds = []string{"db", "files"}
 
 type transfer struct {
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
-	SHA256  string            `json:"sha256"`
+	URL     string     `json:"url"`
+	Headers headerList `json:"headers"`
+	SHA256  string     `json:"sha256"`
+}
+
+// headerList also accepts [], which is how PHP encodes an empty map.
+type headerList map[string]string
+
+func (h *headerList) UnmarshalJSON(b []byte) error {
+	if string(bytes.TrimSpace(b)) == "[]" {
+		*h = nil
+		return nil
+	}
+	return json.Unmarshal(b, (*map[string]string)(h))
 }
 
 type backupParams struct {
