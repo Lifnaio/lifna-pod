@@ -65,7 +65,7 @@ func TestHealthValidatesAndInspects(t *testing.T) {
 
 func TestCapabilitiesAreSorted(t *testing.T) {
 	caps := Default(fakeDocker{}).Capabilities()
-	want := "environment.drush@1 environment.ensure@1 environment.health@1 environment.start@1 environment.stop@1 pod.reconcile@1 resources.remove@1"
+	want := "database.ensure@1 environment.drush@1 environment.ensure@1 environment.health@1 environment.start@1 environment.stop@1 git.fetch@1 pod.reconcile@1 resources.remove@1"
 	if strings.Join(caps, " ") != want {
 		t.Fatal(caps)
 	}

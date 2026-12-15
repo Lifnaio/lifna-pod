@@ -100,6 +100,8 @@ func Default(d Docker) Registry {
 		"environment.stop@1":   environmentStop(d),
 		"environment.drush@1":  environmentDrush(d),
 		"resources.remove@1":   resourcesRemove(d),
+		"database.ensure@1":    databaseEnsure(d),
+		"git.fetch@1":          gitFetch(d),
 	}
 }
 
