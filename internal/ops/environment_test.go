@@ -170,6 +170,12 @@ func TestEnsureRefusesUnsafeParams(t *testing.T) {
 			m["env"].(map[string]string)["MEILI_MASTER_KEY"] = "short"
 			p["meilisearch"] = m
 		},
+		"router image flag": func(p map[string]any) {
+			p["routing"] = map[string]string{"image": "--privileged", "acme_email": "ops@example.com"}
+		},
+		"router email flag": func(p map[string]any) {
+			p["routing"] = map[string]string{"image": "traefik:v3.6", "acme_email": "--log.level=DEBUG"}
+		},
 		"meilisearch memory flag": func(p map[string]any) {
 			m := meiliParams(true)
 			m["memory"] = "--privileged"
@@ -346,6 +352,67 @@ func TestStopAlsoStopsMeilisearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !d.called("stop lifna-acme-main-meilisearch") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func routingParams(p map[string]any) {
+	p["routing"] = map[string]string{"image": "traefik:v3.6", "acme_email": "ops@example.com"}
+}
+
+func TestEnsureServesEnvironmentThroughTheRouter(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, routingParams), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("run -d --name lifna-router --restart unless-stopped --label lifna.role=router --label lifna.router_image=traefik:v3.6 -p 80:80 -p 443:443") {
+		t.Fatalf("router not started: %v", d.calls)
+	}
+	if !d.called("network connect lifna-acme-net lifna-router") {
+		t.Fatalf("router not on the site network: %v", d.calls)
+	}
+	for _, c := range d.calls {
+		if strings.HasPrefix(c, "run -d --name lifna-router") && (!strings.Contains(c, "acme.email=ops@example.com") || !strings.Contains(c, "exposedbydefault=false")) {
+			t.Fatalf("router flags: %s", c)
+		}
+		if strings.HasPrefix(c, "run -d --name lifna-acme-main") && !strings.Contains(c, "--label traefik.docker.network=lifna-acme-net") {
+			t.Fatalf("environment doesn't name its network for the router: %s", c)
+		}
+	}
+}
+
+func TestEnsureReusesARunningRouter(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels[RouterContainer] = `{"lifna.role":"router","lifna.router_image":"traefik:v3.6"}`
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, routingParams), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if d.called("run -d --name lifna-router") || !d.called("start lifna-router") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestEnsureWillNotTakeOverAForeignRouterName(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels[RouterContainer] = `{"app":"something-else"}`
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, routingParams), &nopReporter{}); err == nil {
+		t.Fatal("expected refusal")
+	}
+	if d.called("rm -f lifna-router") || d.called("run -d --name lifna-acme-main") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestEnsureWithoutRoutingLeavesTheRouterAlone(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if d.called("run -d --name lifna-router") || d.called("network connect") {
 		t.Fatalf("calls %v", d.calls)
 	}
 }
