@@ -14,14 +14,19 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lifnaio/lifna-pod/internal/facts"
+	"github.com/lifnaio/lifna-pod/internal/hostcfg"
 	"github.com/lifnaio/lifna-pod/internal/ops"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
 	"github.com/lifnaio/lifna-pod/internal/state"
+	"github.com/lifnaio/lifna-pod/internal/upgrade"
 )
 
 // Version is set at build time with -ldflags "-X github.com/lifnaio/lifna-pod/internal/agent.Version=…".
@@ -32,24 +37,40 @@ var ErrRejected = errors.New("core rejected this pod")
 
 // Agent holds what every request needs.
 type Agent struct {
-	Store  state.Store
-	Facts  facts.Collector
-	Ops    ops.Registry
-	HTTP   *http.Client
-	Logger *slog.Logger
-	Now    func() time.Time
+	Store state.Store
+	Facts facts.Collector
+	Ops   ops.Registry
+	HTTP  *http.Client
+	// Downloads fetches release binaries, which take longer than a Core request.
+	Downloads *http.Client
+	Logger    *slog.Logger
+	Now       func() time.Time
+	// Arch picks the release binary an upgrade downloads.
+	Arch string
+	// RebootRequiredFile is reported to Core so it can show a restart is pending.
+	RebootRequiredFile string
+	// jobsPausedUntil holds job polling while the updater swaps the binary and restarts the agent.
+	jobsPausedUntil atomic.Int64
 }
 
 // New returns an agent with production defaults.
 func New(store state.Store) *Agent {
-	return &Agent{
-		Store:  store,
-		Facts:  facts.Default(),
-		Ops:    ops.Default(ops.CLI{}),
-		HTTP:   &http.Client{Timeout: 30 * time.Second},
-		Logger: slog.Default(),
-		Now:    time.Now,
+	a := &Agent{
+		Store:              store,
+		Facts:              facts.Default(),
+		Ops:                ops.Default(ops.CLI{}),
+		HTTP:               &http.Client{Timeout: 30 * time.Second},
+		Downloads:          &http.Client{Timeout: 10 * time.Minute},
+		Logger:             slog.Default(),
+		Now:                time.Now,
+		Arch:               runtime.GOARCH,
+		RebootRequiredFile: hostcfg.RebootRequiredFile,
 	}
+	// Only advertised where the root updater is installed, so Core never sends an upgrade nothing can apply.
+	if _, err := os.Stat(hostcfg.UpdatePathUnit); err == nil {
+		a.Ops[UpgradeCapability] = a.upgradeAgent()
+	}
+	return a
 }
 
 // ValidateCoreURL refuses plain HTTP except to loopback, so a Pod never sends its reports in clear text.
@@ -67,7 +88,13 @@ func ValidateCoreURL(raw string) (string, error) {
 }
 
 func (a *Agent) report(ctx context.Context) protocol.Report {
-	return protocol.Report{PodVersion: Version, Capabilities: a.Ops.Capabilities(), Capacity: a.Facts.Capacity(ctx)}
+	r := protocol.Report{PodVersion: Version, Capabilities: a.Ops.Capabilities(), Capacity: a.Facts.Capacity(ctx)}
+	if a.RebootRequiredFile != "" {
+		_, err := os.Stat(a.RebootRequiredFile)
+		r.RebootRequired = err == nil
+	}
+	r.AgentUpgrade = upgrade.ReadStatus(a.Store.Dir)
+	return r
 }
 
 // Enrol registers this host with Core using a single-use token, and saves the result.
@@ -194,6 +221,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	wait := interval(st.HeartbeatIntervalSeconds)
 	failures := 0
+	checkedIn := false
 	for {
 		if a.Store.Disconnected() {
 			a.Logger.Warn("pod is disconnected from Core by its operator; not sending heartbeats")
@@ -204,6 +232,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		case err == nil:
 			failures = 0
 			wait = next
+			if !checkedIn {
+				checkedIn = true
+				// The updater waits for this before it calls an upgrade good; without it, it rolls back.
+				if err := upgrade.MarkHealthy(a.Store.Dir, Version); err != nil {
+					a.Logger.Warn("could not record a healthy check-in", "error", err)
+				}
+			}
 		case errors.Is(err, ErrRejected):
 			failures++
 			a.Logger.Error("Core rejected this Pod; it may have been revoked", "error", err)

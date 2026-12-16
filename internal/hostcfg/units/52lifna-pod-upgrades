@@ -1,0 +1,5 @@
+// Managed by lifna-pod. Security updates install every day; lifna-pod-reboot.timer restarts the
+// server at 04:00 when one of them needs it, so unattended-upgrades never reboots on its own.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "false";

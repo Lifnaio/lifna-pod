@@ -54,7 +54,7 @@ esac
 echo "==> Installing Docker and base packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q ca-certificates curl docker.io
+apt-get install -y -q ca-certificates curl docker.io unattended-upgrades
 systemctl enable --now docker
 
 echo "==> Creating the lifna-pod user"
@@ -97,17 +97,10 @@ fi
 echo "==> Enrolling with ${CORE_URL}"
 runuser -u lifna-pod -- env LIFNA_POD_DIR=/etc/lifna-pod /usr/local/bin/lifna-pod enrol "$CORE_URL" "$TOKEN"
 
+echo "==> Setting up the agent's service, updater and nightly security restart"
+/usr/local/bin/lifna-pod install-host-config
+
 echo "==> Starting the agent"
-SERVICE_URL="https://raw.githubusercontent.com/${REPO}/main/deploy/lifna-pod.service"
-# BASH_SOURCE is unset when the script is piped into bash.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-if [ -f "$SCRIPT_DIR/lifna-pod.service" ]; then
-    install -m 0644 "$SCRIPT_DIR/lifna-pod.service" /etc/systemd/system/lifna-pod.service
-else
-    curl -fsSL -o /etc/systemd/system/lifna-pod.service "$SERVICE_URL"
-fi
-systemctl daemon-reload
-systemctl enable lifna-pod
 # restart, not start: a re-enrol must make a running agent read its new enrolment.
 systemctl restart lifna-pod
 echo "Done. Check with: systemctl status lifna-pod && lifna-pod status"

@@ -64,6 +64,18 @@ type Report struct {
 	PodVersion   string   `json:"pod_version"`
 	Capabilities []string `json:"capabilities"`
 	Capacity     Capacity `json:"capacity"`
+	// RebootRequired means an installed security update waits for the nightly restart.
+	RebootRequired bool           `json:"reboot_required"`
+	AgentUpgrade   *UpgradeStatus `json:"agent_upgrade,omitempty"`
+}
+
+// UpgradeStatus is the outcome of the Pod's last self-upgrade: succeeded, failed or rolled_back.
+type UpgradeStatus struct {
+	Version    string `json:"version"`
+	From       string `json:"from,omitempty"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	FinishedAt int64  `json:"finished_at"`
 }
 
 // EnrolRequest is the body of POST /api/pod/v1/enrol.

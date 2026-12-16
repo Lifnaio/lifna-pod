@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lifnaio/lifna-pod/internal/hostcfg"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
 	"github.com/lifnaio/lifna-pod/internal/state"
 )
@@ -34,6 +35,14 @@ func (a *Agent) runJobs(ctx context.Context, st state.State) {
 	for {
 		if a.Store.Disconnected() {
 			return
+		}
+		if a.jobsPaused() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
 		next, err := a.PollOnce(ctx, st, pub)
 		if err != nil {
@@ -92,9 +101,13 @@ func (a *Agent) execute(ctx context.Context, st state.State, key ed25519.Private
 	if !ok {
 		return finish(protocol.JobResult{Status: "failed", Error: "this Pod does not support " + capability})
 	}
-	if cached, ok := a.cachedResult(job.IdempotencyKey); ok {
+	// Upgrades aren't served from the cache: a rerun must look at the version actually running now.
+	if cached, ok := a.cachedResult(job.IdempotencyKey); ok && capability != UpgradeCapability {
 		return finish(cached)
 	}
+
+	a.setBusy(true)
+	defer a.setBusy(false)
 
 	timeout := time.Duration(max(job.TimeoutSeconds, 1)) * time.Second
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -116,10 +129,23 @@ func (a *Agent) execute(ctx context.Context, st state.State, key ed25519.Private
 	default:
 		res = protocol.JobResult{Status: "failed", Error: runErr.Error()}
 	}
-	if res.Status == "succeeded" {
+	if res.Status == "succeeded" && capability != UpgradeCapability {
 		a.cacheResult(job.IdempotencyKey, res)
 	}
-	return finish(res)
+	err := finish(res)
+	if capability == UpgradeCapability && res.Status == "succeeded" && res.Result["scheduled"] == true {
+		a.handOverUpgrade()
+	}
+	return err
+}
+
+func (a *Agent) setBusy(on bool) {
+	path := filepath.Join(a.Store.Dir, hostcfg.BusyFile)
+	if on {
+		_ = os.WriteFile(path, []byte(strconv.FormatInt(a.Now().Unix(), 10)+"\n"), 0o600)
+		return
+	}
+	_ = os.Remove(path)
 }
 
 func (a *Agent) complete(ctx context.Context, st state.State, key ed25519.PrivateKey, jobID string, res protocol.JobResult) error {

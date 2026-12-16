@@ -1,0 +1,10 @@
+[Unit]
+Description=Install a staged Lifna Pod agent upgrade, rolling back if it fails to check in
+Documentation=https://github.com/lifnaio/lifna-pod
+
+[Service]
+Type=oneshot
+# Runs as root because it replaces /usr/local/bin/lifna-pod; the agent itself never does.
+ExecStart=/usr/local/bin/lifna-pod self-update
+Environment=LIFNA_POD_DIR=/etc/lifna-pod
+TimeoutStartSec=15min

@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart the server if a security update needs it
+Documentation=https://github.com/lifnaio/lifna-pod
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lifna-pod reboot-if-required
+Environment=LIFNA_POD_DIR=/etc/lifna-pod
