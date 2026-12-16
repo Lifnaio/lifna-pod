@@ -11,7 +11,7 @@ This is an early release. The agent enrols with Core, reports health and capacit
 - **Single-use enrolment.** Core issues a token that works once and expires after 15 minutes.
 - **Every request signed.** Requests carry a timestamp, a random nonce and a signature over method, URI, timestamp, nonce and body hash. Core rejects stale timestamps and reused nonces, so captured requests can't be replayed.
 - **Revocable.** Core can revoke a Pod, and the Pod's own operator can run `lifna-pod disconnect`. Either way the sites on the server keep serving.
-- **No arbitrary shell.** Core can only ask for operations from a fixed, versioned catalogue that the Pod advertises, and every job is signed with a Core key the Pod pinned at enrolment. Core never gets a shell on the host.
+- **No shell on the host.** Core can only ask for operations from a fixed, versioned catalogue that the Pod advertises, and every job is signed with a Core key the Pod pinned at enrolment. Commands Core runs with `environment.exec` stay inside one site's own container, as `www-data`; Core never gets a shell on the host.
 
 ## Operations
 
@@ -20,6 +20,8 @@ This is an early release. The agent enrols with Core, reports health and capacit
 | `pod.reconcile@1` | Lists the Lifna containers on the server. |
 | `environment.ensure@1` | Creates or recreates an environment container, its volume, its password-protected Redis sidecar and, when the site has it, the environment's own Meilisearch (no published port, master key passed in an env file, memory-limited, index on its own volume), writes `lifna.settings.php` and waits until it is healthy. With `routing` set, it also makes sure the Pod's router runs (below). With `git` set, it mounts the environment's git mirror read-only so the runner clones the site from it on first boot and runs `composer install`. |
 | `git.fetch@1` | Fetches a site's repository (https only) into the environment's bare mirror volume. The token goes to a throwaway container that mounts only the mirror, through an env file, and is never written to the mirror or the tenant container. |
+| `git.push@1` | Publishes a branch from an environment's checkout. A throwaway container mounts the checkout read-only and copies the commits into the mirror with the mirror's own git, so the site's hooks never run; the push then goes from the mirror with the token in an env file. |
+| `environment.exec@1` | Runs one command (an argv, no shell added) inside the environment's own container as `www-data` in `/var/www/html`, with optional extra environment variables and stdin. This is how Core runs Composer, local git, SQL and the site's own deploy and build commands. It reaches nothing beyond that container. |
 | `database.ensure@1` | Runs the site's MariaDB sidecar (`lifna-<site>-db`, no published port, root password in an env file) on the site's network and creates the environment's database and user. |
 | `environment.start@1` / `environment.stop@1` | Starts or stops an existing environment. Stopping also stops its Meilisearch. |
 | `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. |
