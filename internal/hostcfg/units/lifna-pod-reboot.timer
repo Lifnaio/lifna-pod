@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart the server at 04:00 when a security update needs it
+Documentation=https://github.com/lifnaio/lifna-pod
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

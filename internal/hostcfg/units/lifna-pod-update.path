@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for Lifna Pod agent upgrades staged by the agent
+Documentation=https://github.com/lifnaio/lifna-pod
+
+[Path]
+PathExists=/etc/lifna-pod/upgrade/request.json
+Unit=lifna-pod-update.service
+
+[Install]
+WantedBy=multi-user.target

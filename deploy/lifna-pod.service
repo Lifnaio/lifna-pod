@@ -1,3 +1,5 @@
+# Installers before v0.3.0 download this from main. Newer ones install internal/hostcfg/units/lifna-pod.service,
+# which is the copy to change; keep the two the same.
 [Unit]
 Description=Lifna Pod agent
 Documentation=https://github.com/lifnaio/lifna-pod

@@ -1,0 +1,22 @@
+[Unit]
+Description=Lifna Pod agent
+Documentation=https://github.com/lifnaio/lifna-pod
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lifna-pod
+Group=lifna-pod
+ExecStart=/usr/local/bin/lifna-pod run
+Restart=always
+RestartSec=10
+Environment=LIFNA_POD_DIR=/etc/lifna-pod
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/etc/lifna-pod
+
+[Install]
+WantedBy=multi-user.target

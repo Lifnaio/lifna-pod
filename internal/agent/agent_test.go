@@ -9,12 +9,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/lifnaio/lifna-pod/internal/facts"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
 	"github.com/lifnaio/lifna-pod/internal/state"
+	"github.com/lifnaio/lifna-pod/internal/upgrade"
 )
 
 func testAgent(t *testing.T) *Agent {
@@ -140,5 +144,25 @@ func TestBackoffIsCapped(t *testing.T) {
 	}
 	if got := backoff(30*time.Second, 20); got != 10*time.Minute {
 		t.Fatal(got)
+	}
+}
+
+func TestRunMarksTheVersionHealthyAfterItsFirstCheckIn(t *testing.T) {
+	core := &fakeCore{t: t}
+	srv := httptest.NewServer(core)
+	defer srv.Close()
+	a := testAgent(t)
+	if _, err := a.Enrol(context.Background(), srv.URL, "lpe_good"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(upgrade.Dir(a.Store.Dir), 0o700)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_ = a.Run(ctx)
+
+	raw, err := os.ReadFile(filepath.Join(upgrade.Dir(a.Store.Dir), "healthy"))
+	if err != nil || strings.TrimSpace(string(raw)) != upgrade.Bare(Version) {
+		t.Fatalf("healthy marker %q %v", raw, err)
 	}
 }

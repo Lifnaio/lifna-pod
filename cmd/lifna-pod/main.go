@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/lifnaio/lifna-pod/internal/agent"
+	"github.com/lifnaio/lifna-pod/internal/hostcfg"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
 	"github.com/lifnaio/lifna-pod/internal/state"
+	"github.com/lifnaio/lifna-pod/internal/upgrade"
 )
 
 const usage = `lifna-pod: the Lifna Pod agent
@@ -26,6 +28,11 @@ Usage:
   lifna-pod disconnect                 Stop talking to Core; sites keep serving
   lifna-pod reconnect                  Undo disconnect
   lifna-pod version                    Print agent and protocol versions
+
+Run as root by the installer and systemd:
+  lifna-pod install-host-config        Install the agent's systemd units, updater and nightly restart
+  lifna-pod self-update                Install an upgrade the agent staged, rolling back if it fails
+  lifna-pod reboot-if-required         Restart the server if a security update needs it
 
 Environment:
   LIFNA_POD_DIR   State directory (default /etc/lifna-pod)
@@ -83,6 +90,28 @@ func run(args []string, store state.Store) error {
 		return nil
 	case "reconnect":
 		return store.SetDisconnected(false)
+	case "install-host-config":
+		if err := requireRoot(); err != nil {
+			return err
+		}
+		return hostcfg.Default(store.Dir).Install(ctx)
+	case "self-update":
+		if err := requireRoot(); err != nil {
+			return err
+		}
+		// The outcome goes to Core in the next heartbeat. Exiting 0 even after a rollback keeps the path
+		// unit from treating its service as failed and refusing the next upgrade.
+		res := upgrade.DefaultApplier(store.Dir).Apply(ctx)
+		if res.Status == "failed" || res.Status == "rolled_back" {
+			fmt.Fprintf(os.Stderr, "upgrade to %s %s: %s\n", res.Version, res.Status, res.Error)
+		}
+		return nil
+	case "reboot-if-required":
+		if err := requireRoot(); err != nil {
+			return err
+		}
+		_, err := hostcfg.Default(store.Dir).RebootIfRequired(ctx, hostcfg.DefaultRebootPolicy)
+		return err
 	case "version":
 		fmt.Printf("lifna-pod %s (protocol %s)\n", agent.Version, protocol.Version)
 		return nil
@@ -90,4 +119,11 @@ func run(args []string, store state.Store) error {
 		flag.Usage()
 		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+func requireRoot() error {
+	if os.Geteuid() != 0 {
+		return errors.New("run this as root")
+	}
+	return nil
 }
