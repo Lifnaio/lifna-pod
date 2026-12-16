@@ -11,7 +11,7 @@ This is an early release. The agent enrols with Core, reports health and capacit
 - **Single-use enrolment.** Core issues a token that works once and expires after 15 minutes.
 - **Every request signed.** Requests carry a timestamp, a random nonce and a signature over method, URI, timestamp, nonce and body hash. Core rejects stale timestamps and reused nonces, so captured requests can't be replayed.
 - **Revocable.** Core can revoke a Pod, and the Pod's own operator can run `lifna-pod disconnect`. Either way the sites on the server keep serving.
-- **No arbitrary shell.** Core can only ask for operations from a fixed, versioned catalogue that the Pod advertises, and every job is signed with a Core key the Pod pinned at enrolment. Core never gets a shell on the host.
+- **No shell on the host.** Core can only ask for operations from a fixed, versioned catalogue that the Pod advertises, and every job is signed with a Core key the Pod pinned at enrolment. Commands Core runs with `environment.exec` stay inside one site's own container, as `www-data`; Core never gets a shell on the host.
 
 ## Operations
 
