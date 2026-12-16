@@ -102,6 +102,8 @@ func Default(d Docker) Registry {
 		"environment.drush@1":  environmentDrush(d),
 		"resources.remove@1":   resourcesRemove(d),
 		"database.ensure@1":    databaseEnsure(d),
+		"database.host@1":      databaseHost(d),
+		"database.remove@1":    databaseRemove(d),
 		"git.fetch@1":          gitFetch(d),
 	}
 	if sd, ok := d.(StreamDocker); ok {
