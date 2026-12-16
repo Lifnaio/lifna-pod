@@ -40,8 +40,10 @@ done
 
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
 [ -n "$CORE_URL" ] && [ -n "$TOKEN" ] || { usage; exit 2; }
-. /etc/os-release
-[ "${ID:-}" = "ubuntu" ] || echo "Warning: only Ubuntu 22.04 and 24.04 are tested; continuing on ${PRETTY_NAME:-unknown}." >&2
+# In a subshell: os-release defines VERSION, which would clobber the agent version chosen above.
+OS_ID="$(. /etc/os-release && echo "${ID:-}")"
+OS_NAME="$(. /etc/os-release && echo "${PRETTY_NAME:-unknown}")"
+[ "$OS_ID" = "ubuntu" ] || echo "Warning: only Ubuntu 22.04 and 24.04 are tested; continuing on ${OS_NAME}." >&2
 
 case "$(uname -m)" in
     x86_64) ARCH=amd64 ;;
