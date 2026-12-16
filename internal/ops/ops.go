@@ -103,6 +103,8 @@ func Default(d Docker) Registry {
 		"resources.remove@1":   resourcesRemove(d),
 		"database.ensure@1":    databaseEnsure(d),
 		"git.fetch@1":          gitFetch(d),
+		"git.push@1":           gitPush(d),
+		"environment.exec@1":   environmentExec(d),
 	}
 	if sd, ok := d.(StreamDocker); ok {
 		// No overall timeout: large archives take a while, and the job's own deadline stops them.

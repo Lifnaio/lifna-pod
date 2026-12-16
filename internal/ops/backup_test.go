@@ -281,7 +281,7 @@ func TestDefaultAdvertisesBackupsOnlyWhenDockerCanStream(t *testing.T) {
 		t.Fatal("advertised backups without streaming")
 	}
 	caps := Default(CLI{}).Capabilities()
-	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.drush@1,environment.ensure@1,environment.health@1,environment.restore@1") {
+	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.drush@1,environment.ensure@1,environment.exec@1,environment.health@1,environment.restore@1") {
 		t.Fatalf("caps %v", caps)
 	}
 }
