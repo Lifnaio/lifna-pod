@@ -140,6 +140,29 @@ func TestEnsureStartsEnvironmentWithoutSecretsInArgs(t *testing.T) {
 	}
 }
 
+func TestEnsureCapsProcessesByDefault(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("run -d --name lifna-acme-main --restart unless-stopped --network lifna-acme-net --pids-limit 2048 --label") {
+		t.Fatalf("no pids limit: %v", d.calls)
+	}
+}
+
+func TestEnsureAppliesCoresMemoryLimit(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	params := ensureParams(t, func(p map[string]any) { p["limits"] = map[string]any{"memory": "1536m", "pids": 512} })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("run -d --name lifna-acme-main --restart unless-stopped --network lifna-acme-net --pids-limit 512 --memory 1536m --memory-swap 1536m --label") {
+		t.Fatalf("limits not applied: %v", d.calls)
+	}
+}
+
 func TestEnsureRefusesUnsafeParams(t *testing.T) {
 	cases := map[string]func(map[string]any){
 		"other site container": func(p map[string]any) { p["container"] = "lifna-other-main" },
@@ -182,6 +205,8 @@ func TestEnsureRefusesUnsafeParams(t *testing.T) {
 		"router email flag": func(p map[string]any) {
 			p["routing"] = map[string]string{"image": "traefik:v3.6", "acme_email": "--log.level=DEBUG"}
 		},
+		"memory limit flag": func(p map[string]any) { p["limits"] = map[string]any{"memory": "--privileged"} },
+		"tiny pids limit":   func(p map[string]any) { p["limits"] = map[string]any{"pids": 5} },
 		"meilisearch memory flag": func(p map[string]any) {
 			m := meiliParams(true)
 			m["memory"] = "--privileged"
