@@ -24,7 +24,7 @@ import (
 // restore commands record what they were fed.
 type streamDocker struct {
 	*scriptDocker
-	dbPath   string
+	driver   string
 	payload  map[string][]byte
 	restored map[string][]byte
 }
@@ -34,16 +34,16 @@ func newStreamDocker() *streamDocker {
 	s.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
 	return &streamDocker{
 		scriptDocker: s,
-		dbPath:       "/var/www/html/db/drupal.sqlite",
-		payload:      map[string][]byte{"db": gz([]byte("SQLite format 3\x00 tables")), "files": tgz("files/logo.png", "png")},
+		driver:       "mysql",
+		payload:      map[string][]byte{"db": gz([]byte("-- MariaDB dump\nCREATE TABLE users (uid int);")), "files": tgz("files/logo.png", "png")},
 		restored:     map[string][]byte{},
 	}
 }
 
 func (s *streamDocker) Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error) {
-	if strings.Contains(strings.Join(args, " "), "SQLite format 3") {
-		s.calls = append(s.calls, strings.Join(args[:4], " ")+" sqlite-probe")
-		return ExecResult{Stdout: []byte(s.dbPath)}, nil
+	if strings.Contains(strings.Join(args, " "), "->driver()") {
+		s.calls = append(s.calls, strings.Join(args[:4], " ")+" driver-probe")
+		return ExecResult{Stdout: []byte(s.driver)}, nil
 	}
 	return s.scriptDocker.Exec(ctx, stdin, args...)
 }
@@ -52,7 +52,7 @@ func (s *streamDocker) Stream(_ context.Context, stdin io.Reader, stdout io.Writ
 	joined := strings.Join(args, " ")
 	s.calls = append(s.calls, joined)
 	kind := "files"
-	if strings.Contains(joined, "sqlite") {
+	if strings.Contains(joined, "drush sql:") {
 		kind = "db"
 	}
 	if stdin != nil {
@@ -151,7 +151,7 @@ func TestBackupUploadsEncryptedArchivesOnly(t *testing.T) {
 	}
 	for _, kind := range []string{"db", "files"} {
 		obj := store.objects["/b/41/"+kind+".enc"]
-		if !bytes.HasPrefix(obj, []byte(sealed.Magic)) || bytes.Contains(obj, []byte("SQLite format 3")) {
+		if !bytes.HasPrefix(obj, []byte(sealed.Magic)) || bytes.Contains(obj, []byte("CREATE TABLE")) {
 			t.Fatalf("%s object is not sealed", kind)
 		}
 		var plain bytes.Buffer
@@ -167,7 +167,7 @@ func TestBackupUploadsEncryptedArchivesOnly(t *testing.T) {
 	if store.headers["/b/41/db.enc"] != "application/octet-stream" {
 		t.Fatal("signed headers not sent")
 	}
-	if !d.called("exec -u www-data lifna-acme-main sh -c") || res["database_path"] != d.dbPath {
+	if !d.called("exec -u www-data lifna-acme-main sh -c") {
 		t.Fatalf("calls %v result %v", d.calls, res)
 	}
 }
@@ -249,7 +249,7 @@ func TestRestorePutsBackTheBackedUpArchives(t *testing.T) {
 	if res["restored"] != true || !bytes.Equal(d.restored["db"], d.payload["db"]) || !bytes.Equal(d.restored["files"], d.payload["files"]) {
 		t.Fatalf("restore fed %v", d.restored)
 	}
-	if !d.called("exec -i -u root lifna-acme-main sh -c") || !d.called("exec -i -u www-data lifna-acme-main sh -c") {
+	if !d.called("exec -i -u www-data -w /var/www/html -e HOME=/tmp lifna-acme-main sh -c") || !d.called("exec -i -u www-data lifna-acme-main sh -c") {
 		t.Fatalf("calls %v", d.calls)
 	}
 }
@@ -283,5 +283,37 @@ func TestDefaultAdvertisesBackupsOnlyWhenDockerCanStream(t *testing.T) {
 	caps := Default(CLI{}).Capabilities()
 	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.drush@1,environment.ensure@1,environment.exec@1,environment.health@1,environment.restore@1") {
 		t.Fatalf("caps %v", caps)
+	}
+}
+
+func TestBackupAndRestoreGoThroughDrush(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("exec -u www-data -w /var/www/html -e HOME=/tmp lifna-acme-main sh -c set -e") {
+		t.Fatalf("calls %v", d.calls)
+	}
+
+	if _, err := environmentRestore(d, srv.Client())(context.Background(), restoreParams(srv, store, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(d.restored["db"], d.payload["db"]) || !d.called("exec -i -u www-data -w /var/www/html -e HOME=/tmp lifna-acme-main") {
+		t.Fatalf("restore fed %v calls %v", d.restored, d.calls)
+	}
+}
+
+func TestBackupOfASiteWithoutADatabaseSaysToFinishTheInstaller(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	d.driver = ""
+	_, srv := newBucket(t)
+	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "finish the Drupal installer") {
+		t.Fatalf("got %v", err)
 	}
 }

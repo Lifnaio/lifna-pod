@@ -63,7 +63,6 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 var (
-	sqlitePath  = regexp.MustCompile(`^/var/www/html(/[A-Za-z0-9._-]+)+$`)
 	sha256Hex   = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	headerName  = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 	queryString = regexp.MustCompile(`\?[^\s"]*`)
@@ -147,41 +146,29 @@ func checkTransferURL(raw string) error {
 	return nil
 }
 
-// sqliteProbe finds the environment's SQLite file the way Core does: ask Drupal, then try
-// Lifna's defaults. It prints nothing when there is no database yet.
-const sqliteProbe = `cd /var/www/html
-p="$(vendor/bin/drush php:eval 'echo \Drupal\Core\Database\Database::getConnection()->getConnectionOptions()["database"] ?? "";' 2>/dev/null || true)"
-for f in "$p" /var/www/html/db/drupal.sqlite /var/www/html/web/sites/default/files/.ht.sqlite /var/www/html/public_html/sites/default/files/.ht.sqlite /var/www/html/sites/default/files/.ht.sqlite; do
-    case "$f" in /var/www/html/*) ;; *) continue ;; esac
-    if [ -f "$f" ] && [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ]; then printf '%s' "$f"; exit 0; fi
-done`
+// driverProbe asks Drupal which database driver it uses; MariaDB reports "mysql".
+const driverProbe = `cd /var/www/html && vendor/bin/drush php:eval 'echo \Drupal\Core\Database\Database::getConnection()->driver();' 2>/dev/null || true`
 
-// sqliteSnapshot copies the database with SQLite's online backup when it can, so a write during
-// the backup can't leave a torn copy, and falls back to a plain copy like Core does.
-const sqliteSnapshot = `set -e
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-if command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$1" ".backup '$tmp/db.sqlite'"
-elif php -r 'exit(class_exists("SQLite3") ? 0 : 1);' 2>/dev/null; then
-    php -r '$s = new SQLite3($argv[1], SQLITE3_OPEN_READONLY); $d = new SQLite3($argv[2]); exit($s->backup($d) ? 0 : 1);' "$1" "$tmp/db.sqlite"
-else
-    cp "$1" "$tmp/db.sqlite"
-fi
-test -s "$tmp/db.sqlite"
-gzip -c "$tmp/db.sqlite"`
+// mysqlDump goes through drush, which reads the credentials from Drupal's own settings, so the
+// Pod never handles the database password. drush dumps MySQL with --single-transaction.
+const mysqlDump = `set -e
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+vendor/bin/drush sql:dump > "$tmp"
+test -s "$tmp"
+gzip -c "$tmp"`
+
+const mysqlRestore = `set -e
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+gunzip -c > "$tmp"
+test -s "$tmp"
+vendor/bin/drush sql:drop -y
+vendor/bin/drush sql:cli < "$tmp"`
 
 const filesArchive = `set -e
 mkdir -p "$1/sites/default/files"
 tar -czf - -C "$1/sites/default" files`
-
-const sqliteRestore = `set -e
-mkdir -p "$(dirname "$1")"
-gunzip -c > "$1.restore"
-test -s "$1.restore"
-chown www-data:www-data "$1.restore"
-mv "$1.restore" "$1"
-rm -f "$1-wal" "$1-shm" "$1-journal"`
 
 // filesRestore matches Core's own restore, so a Pod accepts archives from either side.
 const filesRestore = `set -e
@@ -198,19 +185,16 @@ if [ -z "$source_dir" ]; then echo "Files archive did not contain a Drupal files
 rm -rf "$sites_default/files"
 mv "$source_dir" "$sites_default/files"`
 
-func findSQLite(ctx context.Context, d Docker, container string) (string, error) {
-	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", container, "sh", "-c", sqliteProbe)
+// checkMariaDB makes sure Drupal is installed on MariaDB, the only database Lifna runs.
+func checkMariaDB(ctx context.Context, d Docker, container string) error {
+	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", container, "sh", "-c", driverProbe)
 	if err != nil {
-		return "", err
+		return err
 	}
-	path := strings.TrimSpace(string(res.Stdout))
-	if path == "" {
-		return "", nil
+	if strings.TrimSpace(string(res.Stdout)) != "mysql" {
+		return errors.New("this environment has no MariaDB database yet; finish the Drupal installer first")
 	}
-	if !sqlitePath.MatchString(path) || strings.Contains(path, "..") {
-		return "", fmt.Errorf("refusing database path %q", path)
-	}
-	return path, nil
+	return nil
 }
 
 func environmentReady(ctx context.Context, d Docker, p *backupParams) (string, error) {
@@ -239,12 +223,8 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		if err != nil {
 			return nil, err
 		}
-		dbPath, err := findSQLite(ctx, d, p.Container)
-		if err != nil {
+		if err := checkMariaDB(ctx, d, p.Container); err != nil {
 			return nil, err
-		}
-		if dbPath == "" {
-			return nil, errors.New("this environment has no SQLite database to back up yet")
 		}
 
 		dir, err := os.MkdirTemp("", "lifna-backup-")
@@ -254,10 +234,10 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		defer os.RemoveAll(dir)
 
 		commands := map[string][]string{
-			"db":    {"exec", "-u", "www-data", p.Container, "sh", "-c", sqliteSnapshot, "sh", dbPath},
+			"db":    {"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", p.Container, "sh", "-c", mysqlDump},
 			"files": {"exec", "-u", "www-data", p.Container, "sh", "-c", filesArchive, "sh", docroot},
 		}
-		result := map[string]any{"database_path": dbPath}
+		result := map[string]any{}
 		for i, kind := range archiveKinds {
 			r.Progress("archive "+kind, 10+i*40)
 			path := dir + "/" + kind + ".enc"
@@ -405,18 +385,14 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 			plain[kind] = path
 		}
 
-		dbPath, err := findSQLite(ctx, d, p.Container)
-		if err != nil {
+		if err := checkMariaDB(ctx, d, p.Container); err != nil {
 			return nil, err
-		}
-		if dbPath == "" {
-			dbPath = "/var/www/html/db/drupal.sqlite"
 		}
 		steps := []struct {
 			kind string
 			args []string
 		}{
-			{"db", []string{"exec", "-i", "-u", "root", p.Container, "sh", "-c", sqliteRestore, "sh", dbPath}},
+			{"db", []string{"exec", "-i", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", p.Container, "sh", "-c", mysqlRestore}},
 			{"files", []string{"exec", "-i", "-u", "www-data", p.Container, "sh", "-c", filesRestore, "sh", docroot}},
 		}
 		for i, step := range steps {
@@ -435,7 +411,7 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 			}
 			r.Log("info", "restored "+step.kind)
 		}
-		return map[string]any{"database_path": dbPath, "restored": true}, nil
+		return map[string]any{"restored": true}, nil
 	}
 }
 
