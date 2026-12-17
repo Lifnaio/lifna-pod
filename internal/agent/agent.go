@@ -49,6 +49,8 @@ type Agent struct {
 	Arch string
 	// RebootRequiredFile is reported to Core so it can show a restart is pending.
 	RebootRequiredFile string
+	// Recover settles runner refreshes an earlier agent process left unfinished, before any job runs.
+	Recover func(ctx context.Context)
 	// jobsPausedUntil holds job polling while the updater swaps the binary and restarts the agent.
 	jobsPausedUntil atomic.Int64
 }
@@ -58,13 +60,22 @@ func New(store state.Store) *Agent {
 	a := &Agent{
 		Store:              store,
 		Facts:              facts.Default(),
-		Ops:                ops.Default(ops.CLI{}),
+		Ops:                ops.Default(ops.CLI{}, ops.WithStateDir(store.Dir)),
 		HTTP:               &http.Client{Timeout: 30 * time.Second},
 		Downloads:          &http.Client{Timeout: 10 * time.Minute},
 		Logger:             slog.Default(),
 		Now:                time.Now,
 		Arch:               runtime.GOARCH,
 		RebootRequiredFile: hostcfg.RebootRequiredFile,
+	}
+	a.Recover = func(ctx context.Context) {
+		ops.RecoverRunnerTransactions(ctx, ops.CLI{}, store.Dir, func(level, message string) {
+			if level == "error" {
+				a.Logger.Error(message)
+			} else {
+				a.Logger.Info(message)
+			}
+		})
 	}
 	// Only advertised where the root updater is installed, so Core never sends an upgrade nothing can apply.
 	if _, err := os.Stat(hostcfg.UpdatePathUnit); err == nil {
@@ -215,7 +226,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	if st.JobSigningPublicKey != "" {
-		go a.runJobs(ctx, st)
+		go func() {
+			if a.Recover != nil {
+				a.Recover(ctx)
+			}
+			a.runJobs(ctx, st)
+		}()
 	} else {
 		a.Logger.Warn("Core gave no job signing key at enrolment; this Pod will only send heartbeats")
 	}

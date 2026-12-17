@@ -123,11 +123,12 @@ func (a *Agent) execute(ctx context.Context, st state.State, key ed25519.Private
 	case runErr == nil:
 		res = protocol.JobResult{Status: "succeeded", Result: result}
 	case rep.cancelled():
-		res = protocol.JobResult{Status: "cancelled", Error: "cancelled by Core"}
+		res = protocol.JobResult{Status: "cancelled", Error: "cancelled by Core: " + runErr.Error(), Result: result}
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-		res = protocol.JobResult{Status: "timed_out", Error: fmt.Sprintf("operation exceeded %s", timeout)}
+		res = protocol.JobResult{Status: "timed_out", Error: fmt.Sprintf("operation exceeded %s: %s", timeout, runErr), Result: result}
 	default:
-		res = protocol.JobResult{Status: "failed", Error: runErr.Error()}
+		// A failed operation can still say what it left behind, such as a runner refresh that rolled back.
+		res = protocol.JobResult{Status: "failed", Error: runErr.Error(), Result: result}
 	}
 	if res.Status == "succeeded" && capability != UpgradeCapability {
 		a.cacheResult(job.IdempotencyKey, res)

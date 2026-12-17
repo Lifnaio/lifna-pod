@@ -91,28 +91,80 @@ func (r Registry) Capabilities() []string {
 	return caps
 }
 
+// Option configures Default.
+type Option func(*options)
+
+type options struct{ stateDir string }
+
+// WithStateDir keeps runner refresh journals under dir. Without it the Pod does not offer
+// environment.refresh-runner, because a refresh it could not journal could not be recovered.
+func WithStateDir(dir string) Option { return func(o *options) { o.stateDir = dir } }
+
 // Default returns the operations this build supports.
-func Default(d Docker) Registry {
+func Default(d Docker, opts ...Option) Registry {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	var st *runnerState
+	if o.stateDir != "" {
+		st = newRunnerState(o.stateDir)
+	}
 	reg := Registry{
 		"pod.reconcile@1":      reconcile(d),
-		"environment.health@1": environmentHealth(d),
-		"environment.ensure@1": environmentEnsure(d),
-		"environment.start@1":  environmentStart(d),
-		"environment.stop@1":   environmentStop(d),
-		"environment.drush@1":  environmentDrush(d),
-		"resources.remove@1":   resourcesRemove(d),
+		"environment.health@1": environmentHealth(d, st),
+		"environment.ensure@1": guarded(st, true, environmentEnsure(d)),
+		"environment.start@1":  guarded(st, true, environmentStart(d)),
+		"environment.stop@1":   guarded(st, true, environmentStop(d)),
+		"environment.drush@1":  guarded(st, false, environmentDrush(d)),
+		"resources.remove@1":   guarded(st, false, resourcesRemove(d)),
 		"database.ensure@1":    databaseEnsure(d),
 		"git.fetch@1":          gitFetch(d),
 		"git.push@1":           gitPush(d),
-		"environment.exec@1":   environmentExec(d),
+		"environment.exec@1":   guarded(st, false, environmentExec(d)),
+	}
+	if st != nil {
+		reg[RefreshRunnerCapability] = environmentRefreshRunner(d, st)
 	}
 	if sd, ok := d.(StreamDocker); ok {
 		// No overall timeout: large archives take a while, and the job's own deadline stops them.
 		client := &http.Client{Transport: http.DefaultTransport}
-		reg["environment.backup@1"] = environmentBackup(sd, client)
-		reg["environment.restore@1"] = environmentRestore(sd, client)
+		reg["environment.backup@1"] = guarded(st, false, environmentBackup(sd, client))
+		reg["environment.restore@1"] = guarded(st, true, environmentRestore(sd, client))
 	}
 	return reg
+}
+
+// guarded refuses an operation on an environment whose runner refresh is unresolved and, for
+// lifecycle operations, holds the environment's lock so a refresh can't start underneath it.
+func guarded(st *runnerState, lock bool, h Handler) Handler {
+	if st == nil {
+		return h
+	}
+	return func(ctx context.Context, raw json.RawMessage, r Reporter) (map[string]any, error) {
+		var p struct {
+			Container  string   `json:"container"`
+			Containers []string `json:"containers"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		names := []string{}
+		for _, c := range append(p.Containers, p.Container) {
+			if containerName.MatchString(c) {
+				names = append(names, c)
+			}
+		}
+		if lock && containerName.MatchString(p.Container) {
+			unlock, err := st.lock(p.Container)
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
+		}
+		if err := st.guard(names...); err != nil {
+			return nil, err
+		}
+		return h(ctx, raw, r)
+	}
 }
 
 var containerName = regexp.MustCompile(`^lifna-[a-z0-9][a-z0-9-]{0,100}$`)
@@ -123,6 +175,8 @@ type containerSummary struct {
 	Status string `json:"status"`
 	Site   string `json:"site"`
 	Role   string `json:"role,omitempty"`
+	// Transient containers belong to an in-progress runner refresh and must not be adopted or removed.
+	Transient bool `json:"transient,omitempty"`
 }
 
 func reconcile(d Docker) Handler {
@@ -142,14 +196,19 @@ func reconcile(d Docker) Handler {
 				continue
 			}
 			labels := parseLabels(row.Labels)
-			containers = append(containers, containerSummary{Name: row.Names, State: row.State, Status: row.Status, Site: labels["lifna.site"], Role: labels["lifna.role"]})
+			role := labels["lifna.role"]
+			// A refresh's stopped original and unstarted replacement are not environments.
+			if m := txnSuffix.FindStringSubmatch(row.Names); m != nil {
+				role = "runner-" + map[string]string{"next": "candidate", "prev": "rollback"}[m[1]]
+			}
+			containers = append(containers, containerSummary{Name: row.Names, State: row.State, Status: row.Status, Site: labels["lifna.site"], Role: role, Transient: role == "runner-candidate" || role == "runner-rollback"})
 		}
 		r.Log("info", fmt.Sprintf("found %d Lifna containers", len(containers)))
 		return map[string]any{"containers": containers}, nil
 	}
 }
 
-func environmentHealth(d Docker) Handler {
+func environmentHealth(d Docker, st *runnerState) Handler {
 	return func(ctx context.Context, raw json.RawMessage, r Reporter) (map[string]any, error) {
 		var p struct {
 			Container string `json:"container"`
@@ -159,35 +218,41 @@ func environmentHealth(d Docker) Handler {
 			return nil, fmt.Errorf("params.container must match %s", containerName)
 		}
 		r.Progress("inspect", 20)
-		out, err := d.Run(ctx, "inspect", "--format", "{{json .}}", p.Container)
+		c, exists, err := inspectContainer(ctx, d, p.Container)
 		if err != nil {
-			return map[string]any{"exists": false, "running": false}, nil
+			// Not "missing": Core must not recreate an environment because Docker hiccupped.
+			return nil, fmt.Errorf("could not inspect %s: %w", p.Container, err)
 		}
-		var info struct {
-			State struct {
-				Status  string
-				Running bool
-				Health  *struct{ Status string }
+		if !exists {
+			res := map[string]any{"exists": false, "running": false}
+			if txn := st.current(p.Container); txn != nil {
+				res["runner_transaction"] = txn
 			}
-			Config struct {
-				Image  string
-				Labels map[string]string
-			}
-		}
-		if err := json.Unmarshal(out, &info); err != nil {
-			return nil, fmt.Errorf("docker inspect output: %w", err)
+			return res, nil
 		}
 		// Only containers Lifna created are reported; this stops a job naming some other workload.
-		if _, ok := info.Config.Labels["lifna.site"]; !ok {
+		if _, ok := c.Config.Labels["lifna.site"]; !ok {
 			return nil, fmt.Errorf("%s is not a Lifna container", p.Container)
 		}
 		health := ""
-		if info.State.Health != nil {
-			health = info.State.Health.Status
+		if c.State.Health != nil {
+			health = c.State.Health.Status
 		}
-		// The image reference the container was started from lets Core tell whether it runs the current runner.
-		res := map[string]any{"exists": true, "running": info.State.Running, "status": info.State.Status, "health": health, "image": info.Config.Image}
-		if p.HTTP && info.State.Running {
+		// image is the reference the container was created from, kept for older Cores. image_id
+		// is what it actually runs, and repo_digests are the registry digests Docker verified
+		// for that image when it pulled it, so Core never has to trust a name or a label.
+		res := map[string]any{
+			"exists": true, "running": c.State.Running, "status": c.State.Status, "health": health,
+			"image": c.Config.Image, "image_id": c.Image, "restart_count": c.RestartCount,
+		}
+		if info, ok, err := inspectImage(ctx, d, c.Image); err == nil && ok {
+			res["repo_digests"] = info.RepoDigests
+			res["platform"] = info.Os + "/" + info.Architecture
+		}
+		if txn := st.current(p.Container); txn != nil {
+			res["runner_transaction"] = txn
+		}
+		if p.HTTP && c.State.Running {
 			r.Progress("http", 60)
 			res["http_status"] = httpStatus(ctx, d, p.Container)
 		}
