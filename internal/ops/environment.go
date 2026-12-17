@@ -513,6 +513,19 @@ func bootRuntime(ctx context.Context, d Docker, s *envSpec, r Reporter) (map[str
 	return map[string]any{"container": s.Container, "docroot": docroot, "healthy": true}, nil
 }
 
+// pullRunnerImage refreshes a tag before the container is replaced, while the old one still
+// serves. docker run only pulls a tag it has no copy of, so without this a Pod keeps the
+// runner it first pulled and never gets the weekly or emergency PHP rebuilds. A digest
+// reference already names one exact image, and docker run fetches it when it is missing.
+func pullRunnerImage(ctx context.Context, d Docker, image string, r Reporter) {
+	if strings.Contains(image, "@sha256:") {
+		return
+	}
+	if _, err := d.Run(ctx, "pull", "-q", image); err != nil {
+		r.Log("warn", "could not pull "+image+", starting the copy this Pod already has: "+strings.TrimSpace(truncate(err.Error())))
+	}
+}
+
 func environmentEnsure(d Docker) Handler {
 	return func(ctx context.Context, raw json.RawMessage, r Reporter) (map[string]any, error) {
 		s, err := decodeSpec(raw, true)
@@ -543,6 +556,7 @@ func environmentEnsure(d Docker) Handler {
 			// The router sits on several site networks; this tells it which one reaches this container.
 			s.Labels["traefik.docker.network"] = s.Network
 		}
+		pullRunnerImage(ctx, d, s.Image, r)
 		if _, err := d.Run(ctx, "rm", "-f", s.Container); err != nil && !isNoSuch(err) {
 			return nil, err
 		}
