@@ -20,15 +20,33 @@ type scriptDocker struct {
 	drushExit  int
 	drushOut   string
 	failRunFor string
+	images     map[string]string // reference -> JSON from docker image inspect
 }
 
 func newScript() *scriptDocker {
-	return &scriptDocker{labels: map[string]string{}, docroot: "/var/www/html/web", health: "healthy"}
+	return &scriptDocker{labels: map[string]string{}, images: map[string]string{}, docroot: "/var/www/html/web", health: "healthy"}
+}
+
+func imageJSON(ref string) string {
+	digests := "[]"
+	if repo, digest, ok := splitDigest(ref); ok {
+		digests = `["` + repo + "@" + digest + `"]`
+	}
+	return `{"Id":"sha256:local-` + strings.NewReplacer("/", "-", ":", "-", "@", "-").Replace(ref) + `","RepoDigests":` + digests + `,"Os":"linux","Architecture":"` + HostArch + `"}`
 }
 
 func (s *scriptDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 	s.calls = append(s.calls, strings.Join(args, " "))
 	switch args[0] {
+	case "image":
+		ref := args[len(args)-1]
+		if img, ok := s.images[ref]; ok {
+			return []byte(img), nil
+		}
+		return nil, errors.New("Error response from daemon: No such image: " + ref)
+	case "pull":
+		ref := args[len(args)-1]
+		s.images[ref] = imageJSON(ref)
 	case "inspect":
 		name := args[len(args)-1]
 		l, ok := s.labels[name]
@@ -508,24 +526,75 @@ func TestEnsurePullsATaggedRunnerBeforeReplacingTheContainer(t *testing.T) {
 	}
 }
 
-func TestEnsureLeavesDigestPinnedRunnersToDockerRun(t *testing.T) {
+func TestEnsurePullsADigestPinnedRunnerBeforeReplacingTheContainer(t *testing.T) {
 	PollInterval = 0
 	d := newScript()
 	pinned := "ghcr.io/lifnaio/drupal-runner:8.4@sha256:" + strings.Repeat("a", 64)
+	byDigest := "ghcr.io/lifnaio/drupal-runner@sha256:" + strings.Repeat("a", 64)
 	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, func(p map[string]any) { p["image"] = pinned }), &nopReporter{}); err != nil {
 		t.Fatal(err)
 	}
-	if d.called("pull") {
-		t.Fatalf("pulled a digest reference: %v", d.calls)
+	pull, rm, run := -1, -1, -1
+	for i, c := range d.calls {
+		switch {
+		case c == "pull -q "+byDigest && pull < 0:
+			pull = i
+		case c == "rm -f lifna-acme-main" && rm < 0:
+			rm = i
+		case strings.HasPrefix(c, "run -d --name lifna-acme-main") && run < 0:
+			run = i
+			if !strings.HasSuffix(c, "--pull=never "+pinned) && !strings.Contains(c, "--pull=never --env-file") {
+				t.Fatalf("container not started from the verified local image: %s", c)
+			}
+		}
 	}
-	if !d.called("run -d --name lifna-acme-main") || !strings.Contains(strings.Join(d.calls, "\n"), pinned) {
-		t.Fatalf("container not started from the pinned image: %v", d.calls)
+	if pull < 0 || rm < 0 || run < 0 || pull > rm || rm > run {
+		t.Fatalf("expected pull, then remove, then run: %v", d.calls)
+	}
+}
+
+func TestEnsureKeepsTheOldContainerWhenAPinnedImageCannotBePulled(t *testing.T) {
+	PollInterval = 0
+	d := &failingPull{scriptDocker: newScript()}
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	pinned := "ghcr.io/lifnaio/drupal-runner:8.4@sha256:" + strings.Repeat("b", 64)
+	_, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, func(p map[string]any) { p["image"] = pinned }), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "could not pull") {
+		t.Fatalf("expected a pull failure, got %v", err)
+	}
+	if d.called("rm -f lifna-acme-main") || d.called("run -d --name lifna-acme-main") {
+		t.Fatalf("touched the running environment: %v", d.calls)
+	}
+}
+
+func TestEnsureKeepsTheOldContainerWhenATagIsNeitherPullableNorCached(t *testing.T) {
+	PollInterval = 0
+	d := &failingPull{scriptDocker: newScript()}
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	_, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "no copy") {
+		t.Fatalf("expected a missing image error, got %v", err)
+	}
+	if d.called("rm -f lifna-acme-main") {
+		t.Fatalf("removed the running environment: %v", d.calls)
+	}
+}
+
+func TestEnsureRefusesAnImageForAnotherPlatform(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	pinned := "ghcr.io/lifnaio/drupal-runner@sha256:" + strings.Repeat("c", 64)
+	d.images[pinned] = `{"Id":"sha256:x","RepoDigests":["` + pinned + `"],"Os":"linux","Architecture":"mips"}`
+	_, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, func(p map[string]any) { p["image"] = pinned }), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "built for linux/mips") || d.called("rm -f lifna-acme-main") {
+		t.Fatalf("err %v calls %v", err, d.calls)
 	}
 }
 
 func TestEnsureStartsFromTheLocalCopyWhenThePullFails(t *testing.T) {
 	PollInterval = 0
 	d := &failingPull{scriptDocker: newScript()}
+	d.images["ghcr.io/lifnaio/drupal-runner:php8.3"] = imageJSON("ghcr.io/lifnaio/drupal-runner:php8.3")
 	rep := &nopReporter{}
 	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), rep); err != nil {
 		t.Fatal(err)
