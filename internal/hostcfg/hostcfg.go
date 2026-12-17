@@ -4,8 +4,10 @@
 package hostcfg
 
 import (
+	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,12 @@ const UpdatePathUnit = "/etc/systemd/system/lifna-pod-update.path"
 
 // RebootRequiredFile is written by Ubuntu's update-notifier when an installed package needs a restart.
 const RebootRequiredFile = "/var/run/reboot-required"
+
+// SSHDropIn turns off password logins. sshd reads sshd_config.d in name order and keeps the first value.
+const SSHDropIn = "/etc/ssh/sshd_config.d/10-lifna-pod.conf"
+
+// DockerDaemonConfig is where log rotation and live restore are set for every container on the Pod.
+const DockerDaemonConfig = "/etc/docker/daemon.json"
 
 // BusyFile is touched by the agent while it runs a job, so the nightly restart waits for it.
 const BusyFile = "busy"
@@ -95,6 +103,15 @@ func (h Host) Install(ctx context.Context) error {
 			h.Logger.Warn("could not install unattended-upgrades; security updates will not install by themselves", "error", err)
 		}
 	}
+	// Ubuntu's package turns on its sshd jail by itself.
+	if _, err := os.Stat(h.path("/usr/bin/fail2ban-server")); err != nil {
+		h.Logger.Info("installing fail2ban")
+		if err := h.Run(ctx, "apt-get", "install", "-y", "-q", "fail2ban"); err != nil {
+			h.Logger.Warn("could not install fail2ban; SSH has no brute-force protection", "error", err)
+		}
+	}
+	h.hardenSSH(ctx)
+	h.configureDocker(ctx)
 
 	uid, gid, err := h.LookupUser("lifna-pod")
 	if err != nil {
@@ -118,6 +135,90 @@ func (h Host) Install(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// hardenSSH is best effort: a Pod with a broken sshd config is worse than one that still allows passwords.
+func (h Host) hardenSSH(ctx context.Context) {
+	if !hasAuthorizedKey(h.path("/root/.ssh/authorized_keys")) {
+		h.Logger.Warn("root has no authorized SSH key, so password logins stay as they are")
+		return
+	}
+	if err := h.writeEmbedded("10-lifna-pod.conf", SSHDropIn); err != nil {
+		h.Logger.Warn("could not write the SSH settings", "error", err)
+		return
+	}
+	if err := h.Run(ctx, "sshd", "-t"); err != nil {
+		h.Logger.Warn("sshd rejected the Lifna SSH settings; removing them", "error", err)
+		_ = os.Remove(h.path(SSHDropIn))
+		return
+	}
+	// Existing sessions survive a reload, and socket-activated sshd reads the config per connection anyway.
+	if err := h.Run(ctx, "systemctl", "try-reload-or-restart", "ssh.service"); err != nil {
+		h.Logger.Warn("could not reload sshd; the SSH settings apply from the next restart", "error", err)
+	}
+}
+
+func hasAuthorizedKey(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return true
+		}
+	}
+	return false
+}
+
+// configureDocker adds log rotation, so one noisy site can't fill the disk, and live restore, so an
+// unattended Docker upgrade doesn't stop every site. Settings an operator chose are left alone.
+// Docker is reloaded, never restarted; log rotation reaches a container when it is next created.
+func (h Host) configureDocker(ctx context.Context) {
+	path := h.path(DockerDaemonConfig)
+	cfg := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			h.Logger.Warn("leaving Docker's daemon.json alone because it isn't valid JSON", "error", err)
+			return
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.Logger.Warn("could not read Docker's daemon.json", "error", err)
+		return
+	}
+
+	changed := false
+	driver, _ := cfg["log-driver"].(string)
+	if _, set := cfg["log-opts"]; !set && (driver == "" || driver == "json-file" || driver == "local") {
+		cfg["log-opts"] = map[string]any{"max-size": "10m", "max-file": "3"}
+		changed = true
+	}
+	if _, set := cfg["live-restore"]; !set {
+		cfg["live-restore"] = true
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	out, _ := json.MarshalIndent(cfg, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		h.Logger.Warn("could not write Docker's daemon.json", "error", err)
+		return
+	}
+	tmp := path + ".lifna-tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o644); err != nil {
+		h.Logger.Warn("could not write Docker's daemon.json", "error", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		h.Logger.Warn("could not write Docker's daemon.json", "error", err)
+		return
+	}
+	if err := h.Run(ctx, "systemctl", "reload", "docker.service"); err != nil {
+		h.Logger.Warn("could not reload Docker; its new settings apply from the next restart", "error", err)
+	}
 }
 
 func (h Host) writeEmbedded(name, dest string) error {

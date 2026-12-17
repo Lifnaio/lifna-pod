@@ -58,6 +58,15 @@ type routingSpec struct {
 	ACMEEmail string `json:"acme_email"`
 }
 
+// limitsSpec caps what one environment can take from a Pod it shares with other sites.
+type limitsSpec struct {
+	Memory string `json:"memory"`
+	Pids   int    `json:"pids"`
+}
+
+// DefaultPidsLimit stops a fork bomb or runaway cron in one site from exhausting the Pod's process table.
+const DefaultPidsLimit = 2048
+
 type envSpec struct {
 	Site        string            `json:"site"`
 	Container   string            `json:"container"`
@@ -71,6 +80,7 @@ type envSpec struct {
 	Meilisearch *meilisearchSpec  `json:"meilisearch"`
 	Routing     *routingSpec      `json:"routing"`
 	Git         *gitSpec          `json:"git"`
+	Limits      *limitsSpec       `json:"limits"`
 	WaitSeconds int               `json:"wait_seconds"`
 }
 
@@ -108,6 +118,18 @@ func (s *envSpec) validate(needImage bool) error {
 		if err := s.Git.validate(s.Site); err != nil {
 			return err
 		}
+	}
+	if s.Limits == nil {
+		s.Limits = &limitsSpec{}
+	}
+	if s.Limits.Memory != "" && !memoryLimit.MatchString(s.Limits.Memory) {
+		return errors.New("params.limits.memory must look like 512m or 2g")
+	}
+	if s.Limits.Pids == 0 {
+		s.Limits.Pids = DefaultPidsLimit
+	}
+	if s.Limits.Pids < 64 || s.Limits.Pids > 65536 {
+		return errors.New("params.limits.pids must be between 64 and 65536")
 	}
 	if s.WaitSeconds <= 0 || s.WaitSeconds > 3600 {
 		s.WaitSeconds = 900
@@ -568,6 +590,11 @@ func environmentEnsure(d Docker) Handler {
 		}
 		sort.Strings(labels)
 		args := []string{"run", "-d", "--name", s.Container, "--restart", "unless-stopped", "--network", s.Network}
+		args = append(args, "--pids-limit", strconv.Itoa(s.Limits.Pids))
+		if s.Limits.Memory != "" {
+			// Same as the memory cap, so the container can't spill into swap and slow every site.
+			args = append(args, "--memory", s.Limits.Memory, "--memory-swap", s.Limits.Memory)
+		}
 		for _, k := range labels {
 			args = append(args, "--label", k+"="+s.Labels[k])
 		}
