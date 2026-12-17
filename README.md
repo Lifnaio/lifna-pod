@@ -51,7 +51,13 @@ The wire format is protocol version 1.0. `internal/protocol` includes a test vec
 
 **Security updates.** `unattended-upgrades` installs Ubuntu security updates every day. When one needs a restart (a kernel, for example), `lifna-pod-reboot.timer` restarts the server at 04:00 server time. It waits up to 30 minutes for a running job or agent upgrade to finish and otherwise tries again the next night. Every Lifna container runs with `--restart unless-stopped`, so sites come back by themselves, usually within a minute or two. Environments that were stopped stay stopped. Heartbeats tell Core when a restart is pending. To use another time, add a systemd drop-in for `lifna-pod-reboot.timer`.
 
-Pods installed before v0.3.0 have neither of these. Run the installer once more (Re-enrol in Core) to add them.
+**Host hardening.** `install-host-config` (run by the installer and again after every agent upgrade) also:
+
+- turns off SSH password and keyboard-interactive logins and allows root by key only, through `/etc/ssh/sshd_config.d/10-lifna-pod.conf`. It only does this when root already has an authorized key, checks the result with `sshd -t` and removes the file again if sshd rejects it;
+- installs `fail2ban`, whose Ubuntu package bans repeated SSH failures;
+- adds log rotation (10 MB × 3 per container) and `live-restore` to `/etc/docker/daemon.json`, so one noisy site can't fill the disk and a Docker package upgrade doesn't stop the sites. Settings already in that file are kept. Docker is reloaded, never restarted, so rotation reaches each container the next time it is created.
+
+Pods installed before v0.3.0 have neither the updater nor the restart timer. Run the installer once more (Re-enrol in Core) to add them.
 
 These cover the host only. PHP lives in the Drupal runner image, not in Ubuntu's packages, so a PHP fix reaches a site only when Core recreates its environment on a newer runner. `environment.ensure` pulls a tagged image before it replaces the container, and Core can name the image by digest so every Pod fetches exactly the build it published.
 
