@@ -27,9 +27,9 @@ This is an early release. The agent enrols with Core, reports health and capacit
 | `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. |
 | `environment.drush@1` | Runs a drush command inside the environment's own container as `www-data`. |
 | `resources.remove@1` | Removes containers and volumes of one site. |
-| `environment.backup@1` | Takes a consistent copy of the environment's database (SQLite's online backup, or `drush sql:dump` for MariaDB sites, so the Pod never handles the database password) and a tarball of `sites/default/files`, encrypts both on the Pod and uploads them to presigned object storage URLs Core hands over. |
+| `environment.backup@1` | Dumps the environment's MariaDB database with `drush sql:dump` (single transaction; drush reads the credentials from Drupal's settings, so the Pod never handles the database password) and a tarball of `sites/default/files`, encrypts both on the Pod and uploads them to presigned object storage URLs Core hands over. |
 | `agent.upgrade@1` | Downloads a newer agent release, checks it against the SHA-256 in the signed job and hands it to the root updater (below). Only advertised on Pods where the updater is installed. |
-| `environment.restore@1` | Downloads a backup from presigned URLs, checks its SHA-256, decrypts it and checks the gzip stream, and only then replaces the database and files. It refuses a SQLite backup on a MariaDB site and the other way round. |
+| `environment.restore@1` | Downloads a backup from presigned URLs, checks its SHA-256, decrypts it and checks the gzip stream, and only then replaces the database and files. |
 
 ## Backups
 
