@@ -976,3 +976,34 @@ func TestJournalWritesAreAtomicAndLocksExclusive(t *testing.T) {
 		t.Fatalf("temp files left: %v", left)
 	}
 }
+
+func TestRefreshRefusesAJobTimeoutWithNoRoomForRollback(t *testing.T) {
+	e, orig := healthyEnvironment(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	res, err := refreshCtx(ctx, t, e, t.TempDir(), refreshParamsJSON(func(p map[string]any) { p["rollback_timeout_seconds"] = 600 }))
+	if err == nil || res["outcome"] != OutcomePreflightFailed || res["failed_stage"] != "deadline" {
+		t.Fatalf("res %v err %v", res, err)
+	}
+	assertNotMutated(t, e, orig)
+}
+
+func TestForwardContextKeepsTheRollbackBudget(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), 32*time.Minute)
+	defer cancel()
+	fwd, stop, err := forwardContext(parent, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	pd, _ := parent.Deadline()
+	fd, ok := fwd.Deadline()
+	if !ok || pd.Sub(fd) != 10*time.Minute {
+		t.Fatalf("forward deadline %v, job deadline %v", fd, pd)
+	}
+	if _, stop2, err := forwardContext(context.Background(), 10*time.Minute); err != nil {
+		t.Fatal(err)
+	} else {
+		stop2()
+	}
+}

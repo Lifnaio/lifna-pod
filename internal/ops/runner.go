@@ -619,6 +619,14 @@ func environmentRefreshRunner(d Docker, st *runnerState) Handler {
 			return res, err
 		}
 
+		// Keep the rollback budget out of the forward path, so a rollback still
+		// finishes before the job deadline and Core reads a real outcome.
+		ctx, cancelFwd, err := forwardContext(ctx, time.Duration(p.RollbackTimeoutSeconds)*time.Second)
+		if err != nil {
+			return fail("deadline", err)
+		}
+		defer cancelFwd()
+
 		unlock, err := st.lock(p.Container)
 		if err != nil {
 			return fail("lock", err)
@@ -969,6 +977,20 @@ func (x *refresher) rollback(ctx context.Context, stage string, cause error, res
 	res["outcome"] = OutcomeRolledBack
 	x.r.Log("warn", "runner refresh "+t.ID+" rolled back; "+t.Container+" runs its previous image "+t.Original.ImageID)
 	return res, fmt.Errorf("runner refresh failed at %s and was rolled back to the previous image: %v", stage, cause)
+}
+
+func forwardContext(ctx context.Context, rollback time.Duration) (context.Context, context.CancelFunc, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		c, cancel := context.WithCancel(ctx)
+		return c, cancel, nil
+	}
+	fwd := deadline.Add(-rollback)
+	if time.Until(fwd) < time.Minute {
+		return nil, nil, fmt.Errorf("the job timeout leaves under a minute before the %s rollback budget", rollback)
+	}
+	c, cancel := context.WithDeadline(ctx, fwd)
+	return c, cancel, nil
 }
 
 func errString(err error) string {

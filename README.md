@@ -103,7 +103,7 @@ Destructive steps address containers by ID and check their `lifna.site` (and, fo
 
 Docker's running state and the static `lifna-healthz` file only prove Apache is up, so they are never enough on their own.
 
-**Rollback.** Any failure after the original is stopped runs the rollback in its own context with its own deadline, so a cancelled or timed-out job still rolls back. It works from Docker's real state, not from the stage, so it handles partial command failures the same way:
+**Rollback.** Any failure after the original is stopped runs the rollback in its own context with its own deadline, so a cancelled or timed-out job still rolls back. The forward path ends `rollback_timeout_seconds` before the job deadline, so the rollback also finishes inside the job and the server reads a real outcome; a job whose timeout leaves less than a minute for the forward path is refused before anything changes. It works from Docker's real state, not from the stage, so it handles partial command failures the same way:
 
 1. Find this refresh's replacement by ID (or by its unique name and `lifna.runner_txn` label if the create was cut short), stop it and remove it, and check it is gone. The original is never started while the replacement might still be writing.
 2. Check the original container still exists with its image and site, and rename it back if needed. If its name is taken by anything else, stop.
