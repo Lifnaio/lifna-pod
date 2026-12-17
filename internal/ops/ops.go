@@ -169,7 +169,10 @@ func environmentHealth(d Docker) Handler {
 				Running bool
 				Health  *struct{ Status string }
 			}
-			Config struct{ Labels map[string]string }
+			Config struct {
+				Image  string
+				Labels map[string]string
+			}
 		}
 		if err := json.Unmarshal(out, &info); err != nil {
 			return nil, fmt.Errorf("docker inspect output: %w", err)
@@ -182,7 +185,8 @@ func environmentHealth(d Docker) Handler {
 		if info.State.Health != nil {
 			health = info.State.Health.Status
 		}
-		res := map[string]any{"exists": true, "running": info.State.Running, "status": info.State.Status, "health": health}
+		// The image reference the container was started from lets Core tell whether it runs the current runner.
+		res := map[string]any{"exists": true, "running": info.State.Running, "status": info.State.Status, "health": health, "image": info.Config.Image}
 		if p.HTTP && info.State.Running {
 			r.Progress("http", 60)
 			res["http_status"] = httpStatus(ctx, d, p.Container)

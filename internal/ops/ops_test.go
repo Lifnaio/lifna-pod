@@ -42,13 +42,13 @@ func TestReconcileListsLifnaContainers(t *testing.T) {
 
 func TestHealthValidatesAndInspects(t *testing.T) {
 	d := fakeDocker{
-		"inspect lifna-acme-main": `{"State":{"Status":"running","Running":true,"Health":{"Status":"healthy"}},"Config":{"Labels":{"lifna.site":"acme"}}}`,
+		"inspect lifna-acme-main": `{"State":{"Status":"running","Running":true,"Health":{"Status":"healthy"}},"Config":{"Image":"ghcr.io/lifnaio/drupal-runner:8.4","Labels":{"lifna.site":"acme"}}}`,
 		"inspect lifna-other":     `{"State":{"Status":"running","Running":true},"Config":{"Labels":{}}}`,
 	}
 	h := Default(d)["environment.health@1"]
 
 	res, err := h(context.Background(), json.RawMessage(`{"container":"lifna-acme-main"}`), &nopReporter{})
-	if err != nil || res["running"] != true || res["health"] != "healthy" {
+	if err != nil || res["running"] != true || res["health"] != "healthy" || res["image"] != "ghcr.io/lifnaio/drupal-runner:8.4" {
 		t.Fatalf("res %v err %v", res, err)
 	}
 	if _, err := h(context.Background(), json.RawMessage(`{"container":"postgres; rm -rf /"}`), &nopReporter{}); err == nil {

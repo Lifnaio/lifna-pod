@@ -462,3 +462,60 @@ func TestEnsureRefusesUnsafeGitParams(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsurePullsATaggedRunnerBeforeReplacingTheContainer(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	pull, rm := -1, -1
+	for i, c := range d.calls {
+		if c == "pull -q ghcr.io/lifnaio/drupal-runner:php8.3" && pull < 0 {
+			pull = i
+		}
+		if c == "rm -f lifna-acme-main" && rm < 0 {
+			rm = i
+		}
+	}
+	if pull < 0 || rm < 0 || pull > rm {
+		t.Fatalf("expected a pull before the old container is removed: %v", d.calls)
+	}
+}
+
+func TestEnsureLeavesDigestPinnedRunnersToDockerRun(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	pinned := "ghcr.io/lifnaio/drupal-runner:8.4@sha256:" + strings.Repeat("a", 64)
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, func(p map[string]any) { p["image"] = pinned }), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if d.called("pull") {
+		t.Fatalf("pulled a digest reference: %v", d.calls)
+	}
+	if !d.called("run -d --name lifna-acme-main") || !strings.Contains(strings.Join(d.calls, "\n"), pinned) {
+		t.Fatalf("container not started from the pinned image: %v", d.calls)
+	}
+}
+
+func TestEnsureStartsFromTheLocalCopyWhenThePullFails(t *testing.T) {
+	PollInterval = 0
+	d := &failingPull{scriptDocker: newScript()}
+	rep := &nopReporter{}
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), rep); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(rep.logs, "\n"), "could not pull") || !d.called("run -d --name lifna-acme-main") {
+		t.Fatalf("logs %v calls %v", rep.logs, d.calls)
+	}
+}
+
+type failingPull struct{ *scriptDocker }
+
+func (f *failingPull) Run(ctx context.Context, args ...string) ([]byte, error) {
+	if args[0] == "pull" {
+		f.calls = append(f.calls, strings.Join(args, " "))
+		return nil, errors.New("registry unreachable")
+	}
+	return f.scriptDocker.Run(ctx, args...)
+}

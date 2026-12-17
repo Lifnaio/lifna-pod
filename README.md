@@ -53,6 +53,8 @@ The wire format is protocol version 1.0. `internal/protocol` includes a test vec
 
 Pods installed before v0.3.0 have neither of these. Run the installer once more (Re-enrol in Core) to add them.
 
+These cover the host only. PHP lives in the Drupal runner image, not in Ubuntu's packages, so a PHP fix reaches a site only when Core recreates its environment on a newer runner. `environment.ensure` pulls a tagged image before it replaces the container, and Core can name the image by digest so every Pod fetches exactly the build it published.
+
 ## Install on a server
 
 You need Ubuntu 22.04 or 24.04 and root access. Start by registering the server in Core:
