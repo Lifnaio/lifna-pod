@@ -156,6 +156,26 @@ for f in "$p" /var/www/html/db/drupal.sqlite /var/www/html/web/sites/default/fil
     if [ -f "$f" ] && [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ]; then printf '%s' "$f"; exit 0; fi
 done`
 
+// driverProbe asks Drupal which database driver it uses, for sites whose database is not SQLite.
+const driverProbe = `cd /var/www/html && vendor/bin/drush php:eval 'echo \Drupal\Core\Database\Database::getConnection()->driver();' 2>/dev/null || true`
+
+// mysqlDump goes through drush, which reads the credentials from Drupal's own settings, so the
+// Pod never handles the database password. drush dumps MySQL with --single-transaction.
+const mysqlDump = `set -e
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+vendor/bin/drush sql:dump > "$tmp"
+test -s "$tmp"
+gzip -c "$tmp"`
+
+const mysqlRestore = `set -e
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+gunzip -c > "$tmp"
+test -s "$tmp"
+vendor/bin/drush sql:drop -y
+vendor/bin/drush sql:cli < "$tmp"`
+
 // sqliteSnapshot copies the database with SQLite's online backup when it can, so a write during
 // the backup can't leave a torn copy, and falls back to a plain copy like Core does.
 const sqliteSnapshot = `set -e
@@ -213,6 +233,65 @@ func findSQLite(ctx context.Context, d Docker, container string) (string, error)
 	return path, nil
 }
 
+// database says how to take and restore the environment's database: a SQLite file, or MySQL/MariaDB
+// through drush. kind is "" when Drupal has no database yet.
+type database struct {
+	kind string
+	path string
+}
+
+func findDatabase(ctx context.Context, d Docker, container string) (database, error) {
+	path, err := findSQLite(ctx, d, container)
+	if err != nil || path != "" {
+		return database{kind: "sqlite", path: path}, err
+	}
+	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", container, "sh", "-c", driverProbe)
+	if err != nil {
+		return database{}, err
+	}
+	if strings.TrimSpace(string(res.Stdout)) == "mysql" {
+		return database{kind: "mysql"}, nil
+	}
+	return database{}, nil
+}
+
+func (db database) dumpArgs(container string) []string {
+	if db.kind == "mysql" {
+		return []string{"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", mysqlDump}
+	}
+	return []string{"exec", "-u", "www-data", container, "sh", "-c", sqliteSnapshot, "sh", db.path}
+}
+
+func (db database) restoreArgs(container string) []string {
+	if db.kind == "mysql" {
+		return []string{"exec", "-i", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", mysqlRestore}
+	}
+	return []string{"exec", "-i", "-u", "root", container, "sh", "-c", sqliteRestore, "sh", db.path}
+}
+
+func (db database) result() map[string]any {
+	if db.kind == "mysql" {
+		return map[string]any{"database_driver": "mysql"}
+	}
+	return map[string]any{"database_driver": "sqlite", "database_path": db.path}
+}
+
+// isSQLiteArchive reports whether a gzipped database archive holds a SQLite file rather than SQL.
+func isSQLiteArchive(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(bufio.NewReader(f))
+	if err != nil {
+		return false, err
+	}
+	head := make([]byte, 15)
+	n, _ := io.ReadFull(zr, head)
+	return string(head[:n]) == "SQLite format 3", nil
+}
+
 func environmentReady(ctx context.Context, d Docker, p *backupParams) (string, error) {
 	exists, err := ownedBy(ctx, d, p.Container, p.Site)
 	if err != nil {
@@ -239,12 +318,12 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		if err != nil {
 			return nil, err
 		}
-		dbPath, err := findSQLite(ctx, d, p.Container)
+		db, err := findDatabase(ctx, d, p.Container)
 		if err != nil {
 			return nil, err
 		}
-		if dbPath == "" {
-			return nil, errors.New("this environment has no SQLite database to back up yet")
+		if db.kind == "" {
+			return nil, errors.New("this environment has no database to back up yet; finish the Drupal installer first")
 		}
 
 		dir, err := os.MkdirTemp("", "lifna-backup-")
@@ -254,10 +333,10 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		defer os.RemoveAll(dir)
 
 		commands := map[string][]string{
-			"db":    {"exec", "-u", "www-data", p.Container, "sh", "-c", sqliteSnapshot, "sh", dbPath},
+			"db":    db.dumpArgs(p.Container),
 			"files": {"exec", "-u", "www-data", p.Container, "sh", "-c", filesArchive, "sh", docroot},
 		}
-		result := map[string]any{"database_path": dbPath}
+		result := db.result()
 		for i, kind := range archiveKinds {
 			r.Progress("archive "+kind, 10+i*40)
 			path := dir + "/" + kind + ".enc"
@@ -405,18 +484,25 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 			plain[kind] = path
 		}
 
-		dbPath, err := findSQLite(ctx, d, p.Container)
+		db, err := findDatabase(ctx, d, p.Container)
 		if err != nil {
 			return nil, err
 		}
-		if dbPath == "" {
-			dbPath = "/var/www/html/db/drupal.sqlite"
+		if db.kind == "" {
+			db = database{kind: "sqlite", path: "/var/www/html/db/drupal.sqlite"}
+		}
+		sqliteArchive, err := isSQLiteArchive(plain["db"])
+		if err != nil {
+			return nil, fmt.Errorf("db archive: %w", err)
+		}
+		if sqliteArchive != (db.kind == "sqlite") {
+			return nil, fmt.Errorf("this backup's database does not match this environment's (%s)", db.kind)
 		}
 		steps := []struct {
 			kind string
 			args []string
 		}{
-			{"db", []string{"exec", "-i", "-u", "root", p.Container, "sh", "-c", sqliteRestore, "sh", dbPath}},
+			{"db", db.restoreArgs(p.Container)},
 			{"files", []string{"exec", "-i", "-u", "www-data", p.Container, "sh", "-c", filesRestore, "sh", docroot}},
 		}
 		for i, step := range steps {
@@ -435,7 +521,9 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 			}
 			r.Log("info", "restored "+step.kind)
 		}
-		return map[string]any{"database_path": dbPath, "restored": true}, nil
+		result := db.result()
+		result["restored"] = true
+		return result, nil
 	}
 }
 
