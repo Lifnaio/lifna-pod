@@ -186,3 +186,20 @@ func TestCancelFromCoreStopsTheJob(t *testing.T) {
 		t.Fatalf("status %q", got)
 	}
 }
+
+func TestAFailedJobStillReportsWhatTheOperationLeftBehind(t *testing.T) {
+	core := newJobCore(t)
+	reg := ops.Registry{"test.rollback@1": func(context.Context, json.RawMessage, ops.Reporter) (map[string]any, error) {
+		return map[string]any{"outcome": "rolled_back"}, errors.New("rolled back")
+	}}
+	a, st, srv := jobAgent(t, core, reg)
+	defer srv.Close()
+	core.queue(job("01JOBRRRRRRRRRRRRRRRRRRRRR", "test.rollback", `{}`), nil)
+	if _, err := a.PollOnce(context.Background(), st, core.signKey.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	res := core.results["01JOBRRRRRRRRRRRRRRRRRRRRR"]
+	if res.Status != "failed" || res.Error != "rolled back" || res.Result["outcome"] != "rolled_back" {
+		t.Fatalf("res %+v", res)
+	}
+}

@@ -17,14 +17,15 @@ This is an early release. The agent enrols with Core, reports health and capacit
 
 | Operation | What it does |
 |---|---|
-| `pod.reconcile@1` | Lists the Lifna containers on the server. |
-| `environment.ensure@1` | Creates or recreates an environment container, its volume, its password-protected Redis sidecar and, when the site has it, the environment's own Meilisearch (no published port, master key passed in an env file, memory-limited, index on its own volume), writes `lifna.settings.php` and waits until it is healthy. The environment container gets a process limit (2048 unless Core sends `limits.pids`) and, when Core sends `limits.memory`, a memory cap with no swap, so one site can't starve the others on a shared Pod. With `routing` set, it also makes sure the Pod's router runs (below). With `git` set, it mounts the environment's git mirror read-only so the runner clones the site from it on first boot and runs `composer install`. |
+| `pod.reconcile@1` | Lists the Lifna containers on the server. A refresh's retained original (`…--prev-<id>`) and unstarted replacement (`…--next-<id>`) are marked `transient` with role `runner-rollback` / `runner-candidate`, so they are never taken for environments. |
+| `environment.ensure@1` | Creates or recreates an environment container, its volume, its password-protected Redis sidecar and, when the site has it, the environment's own Meilisearch (no published port, master key passed in an env file, memory-limited, index on its own volume), writes `lifna.settings.php` and waits until it is healthy. The runner image is pulled (a digest reference is pulled when missing and checked against its digest and the host's platform) before the old container is removed, so a registry outage or a bad image leaves the environment serving; if a tag can't be pulled, the copy the Pod already has is used only when there is one. The container is then started with `--pull=never`. The environment container gets a process limit (2048 unless Core sends `limits.pids`) and, when Core sends `limits.memory`, a memory cap with no swap, so one site can't starve the others on a shared Pod. With `routing` set, it also makes sure the Pod's router runs (below). With `git` set, it mounts the environment's git mirror read-only so the runner clones the site from it on first boot and runs `composer install`. |
 | `git.fetch@1` | Fetches a site's repository (https only) into the environment's bare mirror volume. The token goes to a throwaway container that mounts only the mirror, through an env file, and is never written to the mirror or the tenant container. |
 | `git.push@1` | Publishes a branch from an environment's checkout. A throwaway container mounts the checkout read-only and copies the commits into the mirror with the mirror's own git, so the site's hooks never run; the push then goes from the mirror with the token in an env file. |
 | `environment.exec@1` | Runs one command (an argv, no shell added) inside the environment's own container as `www-data` in `/var/www/html`, with optional extra environment variables and stdin. This is how Core runs Composer, local git, SQL and the site's own deploy and build commands. It reaches nothing beyond that container. |
 | `database.ensure@1` | Runs the site's MariaDB sidecar (`lifna-<site>-db`, no published port, root password in an env file) on the site's network and creates the environment's database and user. |
 | `environment.start@1` / `environment.stop@1` | Starts or stops an existing environment. Stopping also stops its Meilisearch. |
-| `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. |
+| `environment.health@1` | Reports container state and, optionally, the HTTP status from inside the container. `image` is the reference the container was created from; `image_id` is the image it actually runs and `repo_digests` the registry digests Docker verified for it. A Docker failure is an error, not "no container". While a runner refresh is open it also reports `runner_transaction`. |
+| `environment.refresh-runner@1` | Replaces only the environment's runner container with a new image, transactionally, and rolls back to the original container if anything fails after the switch. See [Runner refresh](#runner-refresh). Only offered by agents with a state directory for its journal. |
 | `environment.drush@1` | Runs a drush command inside the environment's own container as `www-data`. |
 | `resources.remove@1` | Removes containers and volumes of one site. |
 | `environment.backup@1` | Dumps the environment's MariaDB database with `drush sql:dump` (single transaction; drush reads the credentials from Drupal's settings, so the Pod never handles the database password) and a tarball of `sites/default/files`, encrypts both on the Pod and uploads them to presigned object storage URLs Core hands over. |
@@ -59,7 +60,63 @@ The wire format is protocol version 1.0. `internal/protocol` includes a test vec
 
 Pods installed before v0.3.0 have neither the updater nor the restart timer. Run the installer once more (Re-enrol in Core) to add them.
 
-These cover the host only. PHP lives in the Drupal runner image, not in Ubuntu's packages, so a PHP fix reaches a site only when Core recreates its environment on a newer runner. `environment.ensure` pulls a tagged image before it replaces the container, and Core can name the image by digest so every Pod fetches exactly the build it published.
+These cover the host only. PHP lives in the Drupal runner image, not in Ubuntu's packages, so a PHP fix reaches a site only when Core moves its environment onto a newer runner, which it does with `environment.refresh-runner` (below).
+
+## Runner refresh
+
+`environment.refresh-runner@1` moves one existing environment onto a new Drupal runner image, for example a PHP security build. It touches only the runner container: not the router, Redis, MariaDB or Meilisearch, not git, DNS or Drupal's dependencies, and never a volume. It never prunes images.
+
+**Parameters.** `site`, `container`, `volume`, `network` (checked against the running container), `image`, and optionally `require_digest` (refuse anything but a digest reference), `php_version` (`8.3`), `minimum_php` (`8.3.31`), `host` (sent as the Host header of the app check), `route_host` (also check the site through the Pod's router), `health_timeout_seconds` (300), `stable_seconds` (15), `rollback_timeout_seconds` (600) and `stop_timeout_seconds` (30).
+
+**Before anything changes** (a failure here is `preflight_failed` and the site keeps serving exactly as it was):
+
+1. The image is prepared. A digest reference is inspected locally, pulled by `repo@sha256:…` if missing, and must then list that repository digest and be built for the Pod's platform. The registry digest names a manifest or a multi-platform index, so it is never compared with Docker's local image ID; the local ID is recorded and used from here on. A tag is always pulled; a security refresh never falls back to a cached tag.
+2. `php -r 'echo PHP_VERSION;'` runs in a throwaway container from that image with no volume, no environment variables, no network, no capabilities and not the runner's entrypoint. The version must match `php_version` and be at least `minimum_php`: a digest proves which image it is, not that it is patched.
+3. The running container is inspected and turned back into the spec `environment.ensure` would have used (labels, tenant environment variables, volume and git mirror mounts, network, restart policy, memory and process limits), and validated the same way. Environment entries that are just the old image's defaults, such as `PHP_VERSION`, are dropped so the new image's apply. Anything ensure would not have created (another mount, network or label, a different restart policy) is drift, and the refresh stops with an error that says what drifted.
+4. The current container's health is checked (the baseline, below). An environment that is already unhealthy, stopped, or has no `composer.json` or `vendor/autoload.php` (where the runner's entrypoint would scaffold, clone or `composer install` on start) is refused, so an old problem is never blamed on the new runner.
+5. If the container already runs the verified image ID, the result is `already_current`, still after the health check.
+
+**The transaction.** A journal for the environment is written to `<state dir>/runner-transactions/<container>.json` (temp file, fsync, rename, fsync of the folder) before each step, recording the original container's ID, image ID and reference, the replacement's name and ID, the baseline and the stage. The environment's lifecycle lock is held throughout, and `environment.ensure`, `start`, `stop`, `exec`, `drush`, `backup`, `restore` and `resources.remove` refuse to run while a refresh of that environment is unresolved.
+
+| Stage | What happens |
+|---|---|
+| `prepared` | A copy of `sites/default/settings.php` (with its and the folder's permissions) is kept in `/var/www/html/.lifna-runner-<id>/`, and the `.lifna-runner-refresh` marker tells the runner's entrypoint to skip its startup repair pass. |
+| `creating_candidate` | `docker create --pull=never` makes `<container>--next-<id>` from the verified image with the same configuration, plus a `lifna.runner_txn` label. It is not started, so it takes no traffic: Traefik only routes running containers. Its image ID is checked against the verified one. |
+| `stopping_original` | `docker stop` (graceful), then a check that it really stopped, so two runners never share the writable volume. |
+| `renaming_original` | The original becomes `<container>--prev-<id>`. It is kept, not removed. |
+| `renaming_candidate` | The replacement takes the environment's name, so its Docker DNS name on the site network and its routing labels are those of the original. |
+| `starting_candidate` | `docker start`. Nothing here needs the registry. |
+| `validating` | The health checks below, with bounded retries. |
+| `committed` | Written only after the checks pass. The retained original is then removed by ID, after checking it is still the stopped `…--prev-<id>` of this site. The journal moves to `history/`. A cleanup failure is reported as `cleanup_error` and retried by recovery; it never touches the healthy replacement and doesn't block the environment. |
+
+Destructive steps address containers by ID and check their `lifna.site` (and, for the replacement, `lifna.runner_txn`) label first.
+
+**Health.** Every check must pass on the same attempt, then the container must stay up for `stable_seconds` without restarting:
+
+- the container runs, isn't restarting, and runs the verified image ID;
+- Docker's health check, where the image has one, reports healthy;
+- `php` reports the version the probe saw;
+- the Drupal document root exists, and the web server answers `/lifna-healthz`;
+- `/` (with the site's Host header and `X-Forwarded-Proto: https`) answers 2xx, or a redirect that isn't to `install.php`, `update.php`, `authorize.php` or a maintenance page. 401 or 403 are accepted only when the site answered the same before the refresh (IP allow-lists, basic auth);
+- `drush status --field=bootstrap` reports Successful, when it did before;
+- with `route_host`, the router answers for the site over loopback, when it did before.
+
+Docker's running state and the static `lifna-healthz` file only prove Apache is up, so they are never enough on their own.
+
+**Rollback.** Any failure after the original is stopped runs the rollback in its own context with its own deadline, so a cancelled or timed-out job still rolls back. The forward path ends `rollback_timeout_seconds` before the job deadline, so the rollback also finishes inside the job and the server reads a real outcome; a job whose timeout leaves less than a minute for the forward path is refused before anything changes. It works from Docker's real state, not from the stage, so it handles partial command failures the same way:
+
+1. Find this refresh's replacement by ID (or by its unique name and `lifna.runner_txn` label if the create was cut short), stop it and remove it, and check it is gone. The original is never started while the replacement might still be writing.
+2. Check the original container still exists with its image and site, and rename it back if needed. If its name is taken by anything else, stop.
+3. Start it if it was running, and require the same health it had in the baseline.
+4. Compare `settings.php` with the copy; if the content or permissions changed, put the copy back with its permissions.
+
+No image is pulled, nothing is rebuilt, and the old container is never reconstructed from a mutable tag: it is the same container. The result is `rolled_back` (the job fails; the environment serves on its previous, possibly still vulnerable, image) or `rollback_failed`, when the journal stays at `rollback_failed` with the error and blocks the environment until it is recovered.
+
+**Restart recovery.** When the agent starts, before it runs any job, it settles every journal it finds: a `committed` one is cleaned up, anything earlier is rolled back with the steps above. A refresh job that finds an unresolved journal for its environment tries the same recovery and, if it can't finish, returns `recovery_pending` without starting another replacement.
+
+**Manual recovery.** A `rollback_failed` or `recovery_pending` result means someone has to look. The journal names the original container (`original.id`, renamed `…--prev-<id>` if the switch got that far) and the replacement; both are kept, and so is the settings copy in `/var/www/html/.lifna-runner-<id>/`. Fix the cause (disk space, Docker), then restart the agent (`systemctl restart lifna-pod`) to retry recovery, or put the original back by hand (`docker rm -f <replacement id>; docker rename <original id> <container>; docker start <original id>`) and move the journal into `history/`.
+
+**Data.** A runner refresh restarts the site on the same volume and database. It doesn't restore data: rolling back the container does not undo anything the new runner wrote to the database or files while it ran, and the Pod never restores a database or volume automatically, because that would throw away real users' changes. Core requires a recent backup before it refreshes a production environment.
 
 ## Install on a server
 
@@ -107,6 +164,12 @@ The `lifna-pod` user is in the `docker` group, which is root-equivalent on the h
 ```sh
 go test ./...
 go build ./cmd/lifna-pod
+```
+
+`internal/ops/runner_integration_test.go` runs a real runner refresh, a rollback and a no-op refresh against the local Docker daemon, with a throwaway registry and images built from `php:8.2-cli-alpine` and `php:8.3-cli-alpine`. It is behind a build tag and an environment variable:
+
+```sh
+LIFNA_DOCKER_INTEGRATION=1 go test -tags integration -run Integration -v ./internal/ops/
 ```
 
 The agent uses only the Go standard library.

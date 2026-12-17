@@ -535,17 +535,40 @@ func bootRuntime(ctx context.Context, d Docker, s *envSpec, r Reporter) (map[str
 	return map[string]any{"container": s.Container, "docroot": docroot, "healthy": true}, nil
 }
 
-// pullRunnerImage refreshes a tag before the container is replaced, while the old one still
-// serves. docker run only pulls a tag it has no copy of, so without this a Pod keeps the
-// runner it first pulled and never gets the weekly or emergency PHP rebuilds. A digest
-// reference already names one exact image, and docker run fetches it when it is missing.
-func pullRunnerImage(ctx context.Context, d Docker, image string, r Reporter) {
-	if strings.Contains(image, "@sha256:") {
-		return
+// containerArgs is the docker run/create command line for an environment container, without
+// the env file and image. Secrets go in the returned variables, never on the command line.
+// --pull=never: by the time this runs the image has been prepared and verified, so starting a
+// container never depends on the registry.
+func containerArgs(s *envSpec, verb ...string) ([]string, map[string]string) {
+	labels := make([]string, 0, len(s.Labels))
+	for k := range s.Labels {
+		labels = append(labels, k)
 	}
-	if _, err := d.Run(ctx, "pull", "-q", image); err != nil {
-		r.Log("warn", "could not pull "+image+", starting the copy this Pod already has: "+strings.TrimSpace(truncate(err.Error())))
+	sort.Strings(labels)
+	args := append(append([]string{}, verb...), "--name", s.Container, "--restart", "unless-stopped", "--network", s.Network)
+	args = append(args, "--pids-limit", strconv.Itoa(s.Limits.Pids))
+	if s.Limits.Memory != "" {
+		// Same as the memory cap, so the container can't spill into swap and slow every site.
+		args = append(args, "--memory", s.Limits.Memory, "--memory-swap", s.Limits.Memory)
 	}
+	for _, k := range labels {
+		args = append(args, "--label", k+"="+s.Labels[k])
+	}
+	args = append(args, "-v", s.Volume+":/var/www/html")
+	vars := s.Env
+	if s.Git != nil {
+		// The entrypoint clones from the read-only mirror on first boot, so no git
+		// credential ever exists in the tenant container.
+		args = append(args, "-v", s.Git.MirrorVolume+":"+MirrorPath+":ro")
+		vars = make(map[string]string, len(s.Env)+3)
+		for k, v := range s.Env {
+			vars[k] = v
+		}
+		vars["LIFNA_GIT_MIRROR"] = MirrorPath
+		vars["LIFNA_GIT_URL"] = s.Git.URL
+		vars["LIFNA_GIT_BRANCH"] = s.Git.Branch
+	}
+	return append(args, "--pull=never"), vars
 }
 
 func environmentEnsure(d Docker) Handler {
@@ -578,40 +601,18 @@ func environmentEnsure(d Docker) Handler {
 			// The router sits on several site networks; this tells it which one reaches this container.
 			s.Labels["traefik.docker.network"] = s.Network
 		}
-		pullRunnerImage(ctx, d, s.Image, r)
+		// The image must be on the Pod before the old container goes, so a registry outage or a
+		// bad reference leaves the environment serving instead of removed.
+		r.Progress("prepare image", 15)
+		if _, err := prepareImage(ctx, d, s.Image, true, r); err != nil {
+			return nil, err
+		}
 		if _, err := d.Run(ctx, "rm", "-f", s.Container); err != nil && !isNoSuch(err) {
 			return nil, err
 		}
 
 		r.Progress("start container", 20)
-		labels := make([]string, 0, len(s.Labels))
-		for k := range s.Labels {
-			labels = append(labels, k)
-		}
-		sort.Strings(labels)
-		args := []string{"run", "-d", "--name", s.Container, "--restart", "unless-stopped", "--network", s.Network}
-		args = append(args, "--pids-limit", strconv.Itoa(s.Limits.Pids))
-		if s.Limits.Memory != "" {
-			// Same as the memory cap, so the container can't spill into swap and slow every site.
-			args = append(args, "--memory", s.Limits.Memory, "--memory-swap", s.Limits.Memory)
-		}
-		for _, k := range labels {
-			args = append(args, "--label", k+"="+s.Labels[k])
-		}
-		args = append(args, "-v", s.Volume+":/var/www/html")
-		vars := s.Env
-		if s.Git != nil {
-			// The entrypoint clones from the read-only mirror on first boot, so no git
-			// credential ever exists in the tenant container.
-			args = append(args, "-v", s.Git.MirrorVolume+":"+MirrorPath+":ro")
-			vars = make(map[string]string, len(s.Env)+3)
-			for k, v := range s.Env {
-				vars[k] = v
-			}
-			vars["LIFNA_GIT_MIRROR"] = MirrorPath
-			vars["LIFNA_GIT_URL"] = s.Git.URL
-			vars["LIFNA_GIT_BRANCH"] = s.Git.Branch
-		}
+		args, vars := containerArgs(s, "run", "-d")
 		err = withEnvFile(vars, func(path string) error {
 			_, err := d.Run(ctx, append(args, "--env-file", path, s.Image)...)
 			return err
