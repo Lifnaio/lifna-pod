@@ -230,6 +230,36 @@ func TestEnsureRefusesUnsafeParams(t *testing.T) {
 			m["memory"] = "--privileged"
 			p["meilisearch"] = m
 		},
+		"rabbitmq for another env": func(p map[string]any) {
+			m := rabbitParams(true)
+			m["container"] = "lifna-acme-other-rabbitmq"
+			p["rabbitmq"] = m
+		},
+		"rabbitmq volume of another site": func(p map[string]any) {
+			m := rabbitParams(false)
+			m["volume"] = "lifna-other-main-7-rabbitmq-data"
+			p["rabbitmq"] = m
+		},
+		"rabbitmq extra env": func(p map[string]any) {
+			m := rabbitParams(true)
+			m["env"].(map[string]string)["RABBITMQ_CONFIG_FILE"] = "/tmp/evil"
+			p["rabbitmq"] = m
+		},
+		"rabbitmq erlang args": func(p map[string]any) {
+			m := rabbitParams(true)
+			m["env"].(map[string]string)["RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS"] = "-eval 'os:cmd(\"id\")'"
+			p["rabbitmq"] = m
+		},
+		"rabbitmq short password": func(p map[string]any) {
+			m := rabbitParams(true)
+			m["env"].(map[string]string)["RABBITMQ_DEFAULT_PASS"] = "short"
+			p["rabbitmq"] = m
+		},
+		"rabbitmq memory flag": func(p map[string]any) {
+			m := rabbitParams(true)
+			m["memory"] = "--privileged"
+			p["rabbitmq"] = m
+		},
 	}
 	for name, mutate := range cases {
 		d := newScript()
@@ -401,6 +431,89 @@ func TestStopAlsoStopsMeilisearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !d.called("stop lifna-acme-main-meilisearch") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func rabbitParams(enabled bool) map[string]any {
+	m := map[string]any{
+		"enabled":   enabled,
+		"container": "lifna-acme-main-rabbitmq",
+		"volume":    "lifna-acme-main-7-rabbitmq-data",
+	}
+	if enabled {
+		m["image"] = "rabbitmq:4.4-alpine"
+		m["memory"] = "512m"
+		m["env"] = map[string]string{
+			"RABBITMQ_DEFAULT_USER":               "lifna",
+			"RABBITMQ_DEFAULT_PASS":               "rabbit-password-0123456789",
+			"RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "-rabbit total_memory_available_override_value 536870912",
+		}
+	}
+	return m
+}
+
+func TestEnsureRunsPrivateRabbitmqWithFixedHostnameAndPasswordInEnvFile(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	params := ensureParams(t, func(p map[string]any) { p["rabbitmq"] = rabbitParams(true) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("volume create --label lifna.site=acme lifna-acme-main-7-rabbitmq-data") {
+		t.Fatalf("no data volume: %v", d.calls)
+	}
+	var run string
+	for _, c := range d.calls {
+		if strings.HasPrefix(c, "run -d --name lifna-acme-main-rabbitmq ") {
+			run = c
+		}
+	}
+	if !strings.Contains(run, "--hostname rabbitmq") || !strings.Contains(run, "--network lifna-acme-net --memory 512m") || !strings.Contains(run, "-v lifna-acme-main-7-rabbitmq-data:/var/lib/rabbitmq rabbitmq:4.4-alpine") {
+		t.Fatalf("rabbitmq run %q", run)
+	}
+	if strings.Contains(run, " -p ") || strings.Contains(run, "--publish") || strings.Contains(run, "rabbit-password") {
+		t.Fatalf("rabbitmq must not publish ports or carry its password in args: %q", run)
+	}
+	if !strings.Contains(d.envFile, "RABBITMQ_DEFAULT_PASS=rabbit-password-0123456789\n") {
+		t.Fatalf("env file %q", d.envFile)
+	}
+}
+
+func TestEnsureKeepsRabbitmqOnTheSameImage(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels["lifna-acme-main-rabbitmq"] = `{"lifna.site":"acme","lifna.rabbitmq_image":"rabbitmq:4.4-alpine"}`
+	params := ensureParams(t, func(p map[string]any) { p["rabbitmq"] = rabbitParams(true) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("start lifna-acme-main-rabbitmq") || d.called("rm -f lifna-acme-main-rabbitmq") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestEnsureRemovesRabbitmqWhenTurnedOff(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels["lifna-acme-main-rabbitmq"] = `{"lifna.site":"acme"}`
+	params := ensureParams(t, func(p map[string]any) { p["rabbitmq"] = rabbitParams(false) })
+	if _, err := Default(d)["environment.ensure@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("rm -f lifna-acme-main-rabbitmq") || !d.called("volume rm -f lifna-acme-main-7-rabbitmq-data") || d.called("run -d --name lifna-acme-main-rabbitmq") {
+		t.Fatalf("calls %v", d.calls)
+	}
+}
+
+func TestStopAlsoStopsRabbitmq(t *testing.T) {
+	d := newScript()
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.labels["lifna-acme-main-rabbitmq"] = `{"lifna.site":"acme"}`
+	if _, err := Default(d)["environment.stop@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("stop lifna-acme-main-rabbitmq") {
 		t.Fatalf("calls %v", d.calls)
 	}
 }
