@@ -52,6 +52,16 @@ type meilisearchSpec struct {
 	Env       map[string]string `json:"env"`
 }
 
+// rabbitmqSpec is the environment's own message broker, handled like meilisearchSpec.
+type rabbitmqSpec struct {
+	Enabled   bool              `json:"enabled"`
+	Container string            `json:"container"`
+	Volume    string            `json:"volume"`
+	Image     string            `json:"image"`
+	Memory    string            `json:"memory"`
+	Env       map[string]string `json:"env"`
+}
+
 // routingSpec asks the Pod to serve the environment publicly through its router.
 type routingSpec struct {
 	Image     string `json:"image"`
@@ -78,6 +88,7 @@ type envSpec struct {
 	SettingsPHP string            `json:"settings_php"`
 	Redis       *redisSpec        `json:"redis"`
 	Meilisearch *meilisearchSpec  `json:"meilisearch"`
+	RabbitMQ    *rabbitmqSpec     `json:"rabbitmq"`
 	Routing     *routingSpec      `json:"routing"`
 	Git         *gitSpec          `json:"git"`
 	Limits      *limitsSpec       `json:"limits"`
@@ -106,6 +117,11 @@ func (s *envSpec) validate(needImage bool) error {
 	}
 	if s.Meilisearch != nil {
 		if err := s.Meilisearch.validate(s); err != nil {
+			return err
+		}
+	}
+	if s.RabbitMQ != nil {
+		if err := s.RabbitMQ.validate(s); err != nil {
 			return err
 		}
 	}
@@ -192,6 +208,46 @@ func (m *meilisearchSpec) validate(s *envSpec) error {
 	}
 	if len(m.Env["MEILI_MASTER_KEY"]) < 16 {
 		return errors.New("params.meilisearch.env needs a MEILI_MASTER_KEY of 16+ characters")
+	}
+	return nil
+}
+
+// rabbitmqEnvKeys are the only variables Core may set on the broker, so a job can't smuggle in
+// others such as RABBITMQ_ENABLED_PLUGINS_FILE or a config file path.
+var rabbitmqEnvKeys = map[string]bool{
+	"RABBITMQ_DEFAULT_USER":               true,
+	"RABBITMQ_DEFAULT_PASS":               true,
+	"RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": true,
+}
+
+var rabbitmqErlArgs = regexp.MustCompile(`^-rabbit total_memory_available_override_value [0-9]{1,15}$`)
+
+func (m *rabbitmqSpec) validate(s *envSpec) error {
+	if m.Container != s.Container+"-rabbitmq" {
+		return fmt.Errorf("params.rabbitmq.container must be %s-rabbitmq", s.Container)
+	}
+	if !volumeName.MatchString(m.Volume) || !strings.HasPrefix(m.Volume, "lifna-"+s.Site+"-") || !strings.HasSuffix(m.Volume, "-rabbitmq-data") {
+		return fmt.Errorf("params.rabbitmq.volume must be lifna-%s-…-rabbitmq-data", s.Site)
+	}
+	if !m.Enabled {
+		return nil
+	}
+	if !imageRef.MatchString(m.Image) {
+		return errors.New("params.rabbitmq.image is not a valid image reference")
+	}
+	if !memoryLimit.MatchString(m.Memory) {
+		return errors.New("params.rabbitmq.memory must look like 512m or 1g")
+	}
+	for k, v := range m.Env {
+		if !rabbitmqEnvKeys[k] || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("params.rabbitmq.env: %q is not allowed", k)
+		}
+	}
+	if args, ok := m.Env["RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS"]; ok && !rabbitmqErlArgs.MatchString(args) {
+		return errors.New("params.rabbitmq.env: RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS may only set total_memory_available_override_value")
+	}
+	if m.Env["RABBITMQ_DEFAULT_USER"] == "" || len(m.Env["RABBITMQ_DEFAULT_PASS"]) < 16 {
+		return errors.New("params.rabbitmq.env needs RABBITMQ_DEFAULT_USER and a RABBITMQ_DEFAULT_PASS of 16+ characters")
 	}
 	return nil
 }
@@ -408,6 +464,55 @@ func ensureMeilisearch(ctx context.Context, d Docker, s *envSpec, r Reporter) er
 	})
 }
 
+// ensureRabbitmq runs, or removes, the environment's RabbitMQ. Like Meilisearch it publishes no
+// port. The hostname is fixed because RabbitMQ keeps its data under rabbit@<hostname>: with
+// Docker's random hostname a recreated container would start with an empty broker.
+func ensureRabbitmq(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
+	m := s.RabbitMQ
+	if m == nil {
+		return nil
+	}
+	labels, exists, err := inspectLabels(ctx, d, m.Container)
+	if err != nil {
+		return err
+	}
+	if exists && labels["lifna.site"] != s.Site {
+		return fmt.Errorf("%s exists but is not a Lifna container for site %s", m.Container, s.Site)
+	}
+	if !m.Enabled {
+		if exists {
+			if _, err := d.Run(ctx, "rm", "-f", m.Container); err != nil {
+				return err
+			}
+			r.Log("info", "removed "+m.Container)
+		}
+		if _, err := d.Run(ctx, "volume", "rm", "-f", m.Volume); err != nil && !isNoSuch(err) {
+			return err
+		}
+		return nil
+	}
+	if exists && labels["lifna.rabbitmq_image"] == m.Image {
+		_, err := d.Run(ctx, "start", m.Container)
+		return err
+	}
+	if exists {
+		r.Log("info", "replacing "+m.Container+" to change its image")
+		if _, err := d.Run(ctx, "rm", "-f", m.Container); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Run(ctx, "volume", "create", "--label", "lifna.site="+s.Site, m.Volume); err != nil {
+		return err
+	}
+	return withEnvFile(m.Env, func(path string) error {
+		_, err := d.Run(ctx, "run", "-d", "--name", m.Container, "--hostname", "rabbitmq", "--restart", "unless-stopped",
+			"--network", s.Network, "--memory", m.Memory, "--env-file", path,
+			"--label", "lifna.site="+s.Site, "--label", "lifna.role=rabbitmq", "--label", "lifna.rabbitmq_image="+m.Image,
+			"-v", m.Volume+":/var/lib/rabbitmq", m.Image)
+		return err
+	})
+}
+
 // docrootProbe mirrors Core's detection: composer's drupal-scaffold web-root first, then the usual folders.
 const docrootProbe = `composer_docroot="$(php -r '
 $composer = "/var/www/html/composer.json";
@@ -594,6 +699,9 @@ func environmentEnsure(d Docker) Handler {
 		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
 			return nil, err
 		}
+		if err := ensureRabbitmq(ctx, d, s, r); err != nil {
+			return nil, err
+		}
 		if err := ensureRouter(ctx, d, s, r); err != nil {
 			return nil, err
 		}
@@ -647,6 +755,9 @@ func environmentStart(d Docker) Handler {
 		if err := ensureMeilisearch(ctx, d, s, r); err != nil {
 			return nil, err
 		}
+		if err := ensureRabbitmq(ctx, d, s, r); err != nil {
+			return nil, err
+		}
 		if err := ensureRouter(ctx, d, s, r); err != nil {
 			return nil, err
 		}
@@ -674,11 +785,12 @@ func environmentStop(d Docker) Handler {
 		if _, err := d.Run(ctx, "stop", s.Container); err != nil {
 			return nil, err
 		}
-		// A stopped environment shouldn't keep its search engine's memory reserved.
-		search := s.Container + "-meilisearch"
-		if exists, err := ownedBy(ctx, d, search, s.Site); err == nil && exists {
-			if _, err := d.Run(ctx, "stop", search); err != nil {
-				return nil, err
+		// A stopped environment shouldn't keep its sidecars' memory reserved.
+		for _, sidecar := range []string{s.Container + "-meilisearch", s.Container + "-rabbitmq"} {
+			if exists, err := ownedBy(ctx, d, sidecar, s.Site); err == nil && exists {
+				if _, err := d.Run(ctx, "stop", sidecar); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return map[string]any{"stopped": true, "existed": true}, nil
