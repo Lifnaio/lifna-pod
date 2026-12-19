@@ -397,12 +397,14 @@ func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 	if exists && labels["lifna.site"] != s.Site {
 		return fmt.Errorf("%s exists but is not a Lifna container for site %s", s.Redis.Container, s.Site)
 	}
-	if exists && labels["lifna.redis_auth"] == "1" {
+	if exists && labels["lifna.redis_auth"] == "1" && labels["lifna.redis_image"] == s.Redis.Image {
 		_, err := d.Run(ctx, "start", s.Redis.Container)
 		return err
 	}
 	if exists {
-		r.Log("info", "replacing Redis sidecar that has no password")
+		// The sidecar is only a cache with no volume, so swapping its image (Redis to Valkey, say)
+		// costs the site a cold cache and nothing else.
+		r.Log("info", "replacing Redis sidecar to run "+s.Redis.Image+" with a password")
 		if _, err := d.Run(ctx, "rm", "-f", s.Redis.Container); err != nil {
 			return err
 		}
@@ -411,7 +413,9 @@ func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 		_, err := d.Run(ctx, "run", "-d", "--name", s.Redis.Container, "--restart", "unless-stopped",
 			"--network", s.Network, "--env-file", path,
 			"--label", "lifna.site="+s.Site, "--label", "lifna.role=redis", "--label", "lifna.redis_auth=1",
-			s.Redis.Image, "sh", "-c", `exec redis-server --requirepass "$LIFNA_REDIS_PASSWORD"`)
+			"--label", "lifna.redis_image="+s.Redis.Image,
+			// Valkey images name the server valkey-server; Redis images call it redis-server.
+			s.Redis.Image, "sh", "-c", `exec "$(command -v valkey-server || command -v redis-server)" --requirepass "$LIFNA_REDIS_PASSWORD"`)
 		return err
 	})
 }
