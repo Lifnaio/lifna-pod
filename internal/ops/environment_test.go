@@ -58,6 +58,13 @@ func (s *scriptDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 		}
 		return []byte(l), nil
 	case "run":
+		runLabels := map[string]string{}
+		for i, a := range args {
+			if a == "--label" {
+				k, v, _ := strings.Cut(args[i+1], "=")
+				runLabels[k] = v
+			}
+		}
 		for i, a := range args {
 			if a == "--env-file" {
 				b, _ := os.ReadFile(args[i+1])
@@ -67,7 +74,8 @@ func (s *scriptDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 				if args[i+1] == s.failRunFor {
 					return nil, errors.New("docker run: image not found")
 				}
-				s.labels[args[i+1]] = `{"lifna.site":"acme","lifna.redis_auth":"1"}`
+				b, _ := json.Marshal(runLabels)
+				s.labels[args[i+1]] = string(b)
 			}
 		}
 	}
@@ -119,7 +127,7 @@ func ensureParams(t *testing.T, mutate func(map[string]any)) json.RawMessage {
 		"labels":       map[string]string{"lifna.site": "acme", "traefik.enable": "true"},
 		"env":          map[string]string{"LIFNA_SITE_NAME": "Acme", "STRIPE_KEY": "sk_live_secret"},
 		"settings_php": "<?php\n$settings['x'] = 1;\n",
-		"redis":        map[string]string{"container": "lifna-acme-redis", "image": "redis:7-alpine", "password": "0123456789abcdef0123"},
+		"redis":        map[string]string{"container": "lifna-acme-redis", "image": "valkey/valkey:9-alpine", "password": "0123456789abcdef0123"},
 		"wait_seconds": 1,
 	}
 	if mutate != nil {
@@ -304,7 +312,7 @@ func TestStartAndStop(t *testing.T) {
 	}
 
 	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
-	d.labels["lifna-acme-redis"] = `{"lifna.site":"acme","lifna.redis_auth":"1"}`
+	d.labels["lifna-acme-redis"] = `{"lifna.site":"acme","lifna.redis_auth":"1","lifna.redis_image":"valkey/valkey:9-alpine"}`
 	if _, err := Default(d)["environment.start@1"](context.Background(), params, &nopReporter{}); err != nil {
 		t.Fatal(err)
 	}
@@ -725,4 +733,35 @@ func (f *failingPull) Run(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, errors.New("registry unreachable")
 	}
 	return f.scriptDocker.Run(ctx, args...)
+}
+
+func TestRedisSidecarOnAnOldImageIsReplaced(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	params := ensureParams(t, nil)
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.labels["lifna-acme-redis"] = `{"lifna.site":"acme","lifna.redis_auth":"1"}`
+	if _, err := Default(d)["environment.start@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("rm -f lifna-acme-redis") || !d.called("run -d --name lifna-acme-redis") || d.called("start lifna-acme-redis") {
+		t.Fatalf("expected the Redis sidecar to be recreated, calls %v", d.calls)
+	}
+	var run string
+	for _, c := range d.calls {
+		if strings.HasPrefix(c, "run -d --name lifna-acme-redis") {
+			run = c
+		}
+	}
+	if !strings.Contains(run, "lifna.redis_image=valkey/valkey:9-alpine") || !strings.Contains(run, "valkey/valkey:9-alpine sh -c") || !strings.Contains(run, "command -v valkey-server || command -v redis-server") {
+		t.Fatalf("redis run: %s", run)
+	}
+
+	d.calls = nil
+	if _, err := Default(d)["environment.start@1"](context.Background(), params, &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("start lifna-acme-redis") || d.called("rm -f lifna-acme-redis") {
+		t.Fatalf("expected the current sidecar to be started as it is, calls %v", d.calls)
+	}
 }
