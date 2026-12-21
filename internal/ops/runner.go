@@ -22,6 +22,11 @@ import (
 // name while the new one starts, and anything that fails after the switch puts the old one back.
 const RefreshRunnerCapability = "environment.refresh-runner@1"
 
+// RefreshRunnerGitCapability is the same refresh, which also accepts params.git to mount a site's git
+// mirror on the replacement. Core uses it to connect a repository without taking the site down: the
+// original keeps serving until the replacement passes its health checks, and comes back if it doesn't.
+const RefreshRunnerGitCapability = "environment.refresh-runner@2"
+
 // Outcomes of a runner refresh, shared with Core.
 const (
 	OutcomeAlreadyCurrent  = "already_current"
@@ -74,6 +79,8 @@ type refreshParams struct {
 	StableSeconds          *int   `json:"stable_seconds"`
 	RollbackTimeoutSeconds int    `json:"rollback_timeout_seconds"`
 	StopTimeoutSeconds     int    `json:"stop_timeout_seconds"`
+	// Git, when set, mounts this mirror on the replacement (environment.refresh-runner@2 only).
+	Git *gitSpec `json:"git,omitempty"`
 }
 
 func (p *refreshParams) validate() error {
@@ -109,6 +116,11 @@ func (p *refreshParams) validate() error {
 	for _, h := range []string{p.Host, p.RouteHost} {
 		if h != "" && (len(h) > 253 || !hostName.MatchString(h)) {
 			return errors.New("params.host and params.route_host must be hostnames")
+		}
+	}
+	if p.Git != nil {
+		if err := p.Git.validate(p.Site); err != nil {
+			return err
 		}
 	}
 	p.HealthTimeoutSeconds = clamp(p.HealthTimeoutSeconds, 300, 1, 1800)
@@ -695,6 +707,15 @@ func environmentRefreshRunner(d Docker, st *runnerState) Handler {
 		if err != nil {
 			return fail("validate_layout", err)
 		}
+		addsMirror := false
+		if p.Git != nil {
+			if spec.Git != nil && spec.Git.MirrorVolume != p.Git.MirrorVolume {
+				return fail("validate_layout", fmt.Errorf("%s already mounts the git mirror %s, not %s", p.Container, spec.Git.MirrorVolume, p.Git.MirrorVolume))
+			}
+			addsMirror = spec.Git == nil
+			spec.Git = p.Git
+			res["adds_git_mirror"] = addsMirror
+		}
 		if !orig.State.Running {
 			return fail("validate_original", fmt.Errorf("%s is %s; start the environment before refreshing its runner", p.Container, orig.State.Status))
 		}
@@ -706,7 +727,7 @@ func environmentRefreshRunner(d Docker, st *runnerState) Handler {
 		}
 		res["baseline"] = base
 
-		if orig.Image == img.ID {
+		if orig.Image == img.ID && !addsMirror {
 			res["outcome"] = OutcomeAlreadyCurrent
 			res["resulting_image_id"] = orig.Image
 			if base.PHP != php {

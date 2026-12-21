@@ -926,8 +926,13 @@ func TestRefreshIsOnlyAdvertisedWithAJournal(t *testing.T) {
 	if _, ok := Default(fakeDocker{})[RefreshRunnerCapability]; ok {
 		t.Fatal("advertised without somewhere to journal")
 	}
-	if _, ok := Default(fakeDocker{}, WithStateDir(t.TempDir()))[RefreshRunnerCapability]; !ok {
-		t.Fatal("not advertised")
+	for _, c := range []string{RefreshRunnerCapability, RefreshRunnerGitCapability} {
+		if _, ok := Default(fakeDocker{}, WithStateDir(t.TempDir()))[c]; !ok {
+			t.Fatalf("%s not advertised", c)
+		}
+	}
+	if _, ok := Default(fakeDocker{})[RefreshRunnerGitCapability]; ok {
+		t.Fatal("@2 advertised without somewhere to journal")
 	}
 }
 
@@ -1006,4 +1011,90 @@ func TestForwardContextKeepsTheRollbackBudget(t *testing.T) {
 	} else {
 		stop2()
 	}
+}
+
+// withoutMirror turns the healthy environment into one created before its site had a repository.
+func withoutMirror(orig *fakeContainer) {
+	orig.Mirror = ""
+	env := []string{}
+	for _, kv := range orig.Env {
+		if !strings.HasPrefix(kv, "LIFNA_GIT_") {
+			env = append(env, kv)
+		}
+	}
+	orig.Env = env
+}
+
+func gitParams(p map[string]any) {
+	p["git"] = map[string]any{"mirror_volume": "lifna-acme-main-7-git", "url": "https://github.com/acme/site.git", "branch": "main"}
+}
+
+func TestRefreshAddsTheGitMirrorToACurrentRunnerWithoutDowntimeBeforeItIsHealthy(t *testing.T) {
+	e, orig := healthyEnvironment(t)
+	withoutMirror(orig)
+	img := newImage()
+	e.images[img.ID] = img
+	e.refs[byDigest] = img.ID
+	orig.Image = img.ID
+	dir := t.TempDir()
+	h := Default(e, WithStateDir(dir))[RefreshRunnerGitCapability]
+	if h == nil {
+		t.Fatal("refresh-runner@2 not advertised")
+	}
+	res, err := h(context.Background(), refreshParamsJSON(gitParams), &nopReporter{})
+	if err != nil || res["outcome"] != OutcomeUpdated || res["adds_git_mirror"] != true {
+		t.Fatalf("res %v err %v", res, err)
+	}
+	if len(e.containers) != 1 {
+		t.Fatalf("expected one container, got %v", e.containers)
+	}
+	for _, c := range e.containers {
+		if c.ID == orig.ID || c.Mirror != "lifna-acme-main-7-git" || c.Volume != orig.Volume || !c.Running {
+			t.Fatalf("replacement %+v", c)
+		}
+		env := strings.Join(c.Env, "\n")
+		for _, want := range []string{"LIFNA_GIT_MIRROR=" + MirrorPath, "LIFNA_GIT_URL=https://github.com/acme/site.git", "LIFNA_GIT_BRANCH=main", "STRIPE_KEY=sk_live_secret"} {
+			if !strings.Contains(env, want) {
+				t.Fatalf("env missing %s: %v", want, c.Env)
+			}
+		}
+	}
+	// The original keeps serving until its replacement exists; it is only stopped after the create.
+	if create, stop := e.called("create "), e.called("stop "); create < 0 || stop < create {
+		t.Fatalf("expected create before stop: %v", e.calls)
+	}
+}
+
+func TestRefreshThatAddsTheMirrorPutsTheOriginalBackWhenTheReplacementIsUnhealthy(t *testing.T) {
+	e, orig := healthyEnvironment(t)
+	withoutMirror(orig)
+	e.registry[byDigest].AppCode = 500
+	dir := t.TempDir()
+	res, err := refresh(t, e, dir, refreshParamsJSON(gitParams))
+	assertRolledBack(t, e, orig, dir, res, err, "health_app")
+	if orig.Mirror != "" {
+		t.Fatalf("the original was changed: %+v", orig)
+	}
+}
+
+func TestRefreshRefusesToSwapOneGitMirrorForAnother(t *testing.T) {
+	e, orig := healthyEnvironment(t)
+	res, err := refresh(t, e, t.TempDir(), refreshParamsJSON(func(p map[string]any) {
+		p["git"] = map[string]any{"mirror_volume": "lifna-acme-main-8-git", "url": "https://github.com/acme/site.git", "branch": "main"}
+	}))
+	if err == nil || res["failed_stage"] != "validate_layout" {
+		t.Fatalf("res %v err %v", res, err)
+	}
+	assertOnlyOriginal(t, e, orig)
+}
+
+func TestRefreshRefusesAGitMirrorForAnotherSite(t *testing.T) {
+	e, orig := healthyEnvironment(t)
+	_, err := refresh(t, e, t.TempDir(), refreshParamsJSON(func(p map[string]any) {
+		p["git"] = map[string]any{"mirror_volume": "lifna-other-main-git", "url": "https://github.com/acme/site.git", "branch": "main"}
+	}))
+	if err == nil {
+		t.Fatal("accepted another site's mirror")
+	}
+	assertOnlyOriginal(t, e, orig)
 }
