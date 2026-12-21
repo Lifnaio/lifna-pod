@@ -25,6 +25,7 @@ import (
 type streamDocker struct {
 	*scriptDocker
 	driver   string
+	probe    *ExecResult
 	payload  map[string][]byte
 	restored map[string][]byte
 }
@@ -43,7 +44,13 @@ func newStreamDocker() *streamDocker {
 func (s *streamDocker) Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error) {
 	if strings.Contains(strings.Join(args, " "), "->driver()") {
 		s.calls = append(s.calls, strings.Join(args[:4], " ")+" driver-probe")
-		return ExecResult{Stdout: []byte(s.driver)}, nil
+		if s.probe != nil {
+			return *s.probe, nil
+		}
+		if s.driver == "" {
+			return ExecResult{}, nil
+		}
+		return ExecResult{Stdout: []byte("\n" + driverMarker + s.driver + "\n")}, nil
 	}
 	return s.scriptDocker.Exec(ctx, stdin, args...)
 }
@@ -314,6 +321,38 @@ func TestBackupOfASiteWithoutADatabaseSaysToFinishTheInstaller(t *testing.T) {
 	_, srv := newBucket(t)
 	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
 	if err == nil || !strings.Contains(err.Error(), "finish the Drupal installer") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestBackupIgnoresNoticesDrushPrintsBeforeTheDriver(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	d.probe = &ExecResult{Stdout: []byte("\nDeprecated: Creation of dynamic property Foo::$bar is deprecated in /var/www/html/web/modules/contrib/foo/foo.module on line 12\n\n" + driverMarker + "mysql\n")}
+	_, srv := newBucket(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupSaysWhyDrushCouldNotReportTheDriver(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	d.probe = &ExecResult{ExitCode: 1, Stderr: []byte("In Connection.php line 82:\n  SQLSTATE[HY000] [2002] Connection refused\n")}
+	_, srv := newBucket(t)
+	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "Connection refused") || strings.Contains(err.Error(), "installer") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestBackupNamesADriverThatIsNotMariaDB(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	d.driver = "sqlite"
+	_, srv := newBucket(t)
+	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "sqlite") {
 		t.Fatalf("got %v", err)
 	}
 }

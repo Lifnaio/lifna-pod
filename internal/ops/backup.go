@@ -146,8 +146,12 @@ func checkTransferURL(raw string) error {
 	return nil
 }
 
-// driverProbe asks Drupal which database driver it uses; MariaDB reports "mysql".
-const driverProbe = `cd /var/www/html && vendor/bin/drush php:eval 'echo \Drupal\Core\Database\Database::getConnection()->driver();' 2>/dev/null || true`
+// driverProbe asks Drupal which database driver it uses; MariaDB reports "mysql". The marker
+// sets the answer apart from anything else drush or PHP prints to stdout, such as deprecation
+// notices from older contrib modules.
+const driverProbe = `vendor/bin/drush php:eval 'echo "\nlifna-db-driver:" . \Drupal\Core\Database\Database::getConnection()->driver() . "\n";'`
+
+const driverMarker = "lifna-db-driver:"
 
 // mysqlDump goes through drush, which reads the credentials from Drupal's own settings, so the
 // Pod never handles the database password. drush dumps MySQL with --single-transaction.
@@ -187,14 +191,54 @@ mv "$source_dir" "$sites_default/files"`
 
 // checkMariaDB makes sure Drupal is installed on MariaDB, the only database Lifna runs.
 func checkMariaDB(ctx context.Context, d Docker, container string) error {
-	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", container, "sh", "-c", driverProbe)
+	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", driverProbe)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(string(res.Stdout)) != "mysql" {
+	driver, found := probedDriver(string(res.Stdout))
+	switch {
+	case driver == "mysql":
+		return nil
+	case found && driver != "":
+		return fmt.Errorf("this environment's Drupal uses the %s database driver, not MariaDB", driver)
+	case res.ExitCode != 0:
+		detail := strings.TrimSpace(lastLines(string(res.Stderr)+"\n"+string(res.Stdout), 3))
+		if detail == "" {
+			detail = fmt.Sprintf("exit %d", res.ExitCode)
+		}
+		return fmt.Errorf("drush could not report the database driver: %s", detail)
+	default:
 		return errors.New("this environment has no MariaDB database yet; finish the Drupal installer first")
 	}
-	return nil
+}
+
+func probedDriver(stdout string) (string, bool) {
+	i := strings.LastIndex(stdout, driverMarker)
+	if i < 0 {
+		return "", false
+	}
+	rest := stdout[i+len(driverMarker):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	return strings.TrimSpace(rest), true
+}
+
+func lastLines(s string, n int) string {
+	var keep []string
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			keep = append(keep, line)
+		}
+	}
+	if len(keep) > n {
+		keep = keep[len(keep)-n:]
+	}
+	out := strings.Join(keep, " / ")
+	if len(out) > 500 {
+		out = out[len(out)-500:]
+	}
+	return out
 }
 
 func environmentReady(ctx context.Context, d Docker, p *backupParams) (string, error) {
