@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // scriptDocker records every docker call and answers from a small model of containers.
@@ -21,10 +22,12 @@ type scriptDocker struct {
 	drushOut   string
 	failRunFor string
 	images     map[string]string // reference -> JSON from docker image inspect
+	failPull   map[string]bool   // references whose pull fails as if the registry were down
+	pingReply  string            // what the cache sidecar answers; "" means PONG
 }
 
 func newScript() *scriptDocker {
-	return &scriptDocker{labels: map[string]string{}, images: map[string]string{}, docroot: "/var/www/html/web", health: "healthy"}
+	return &scriptDocker{labels: map[string]string{}, images: map[string]string{}, failPull: map[string]bool{}, docroot: "/var/www/html/web", health: "healthy"}
 }
 
 func imageJSON(ref string) string {
@@ -46,7 +49,15 @@ func (s *scriptDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 		return nil, errors.New("Error response from daemon: No such image: " + ref)
 	case "pull":
 		ref := args[len(args)-1]
+		if s.failPull[ref] {
+			return nil, errors.New("Error response from daemon: Get https://registry-1.docker.io/v2/: net/http: TLS handshake timeout")
+		}
 		s.images[ref] = imageJSON(ref)
+	case "rename":
+		s.labels[args[2]] = s.labels[args[1]]
+		delete(s.labels, args[1])
+	case "rm":
+		delete(s.labels, args[len(args)-1])
 	case "inspect":
 		name := args[len(args)-1]
 		l, ok := s.labels[name]
@@ -104,6 +115,11 @@ func (s *scriptDocker) Exec(_ context.Context, stdin []byte, args ...string) (Ex
 		return ExecResult{Stdout: []byte(s.drushOut), ExitCode: s.drushExit}, nil
 	case strings.Contains(joined, "curl"):
 		return ExecResult{Stdout: []byte("302")}, nil
+	case strings.Contains(joined, " ping"):
+		if s.pingReply != "" {
+			return ExecResult{Stdout: []byte(s.pingReply), ExitCode: 1}, nil
+		}
+		return ExecResult{Stdout: []byte("PONG\n")}, nil
 	}
 	return ExecResult{}, nil
 }
@@ -716,6 +732,7 @@ func TestEnsureStartsFromTheLocalCopyWhenThePullFails(t *testing.T) {
 	PollInterval = 0
 	d := &failingPull{scriptDocker: newScript()}
 	d.images["ghcr.io/lifnaio/drupal-runner:php8.3"] = imageJSON("ghcr.io/lifnaio/drupal-runner:php8.3")
+	d.images["valkey/valkey:9-alpine"] = imageJSON("valkey/valkey:9-alpine")
 	rep := &nopReporter{}
 	if _, err := Default(d)["environment.ensure@1"](context.Background(), ensureParams(t, nil), rep); err != nil {
 		t.Fatal(err)
@@ -763,5 +780,126 @@ func TestRedisSidecarOnAnOldImageIsReplaced(t *testing.T) {
 	}
 	if !d.called("start lifna-acme-redis") || d.called("rm -f lifna-acme-redis") {
 		t.Fatalf("expected the current sidecar to be started as it is, calls %v", d.calls)
+	}
+}
+
+func oldRedisSidecar(d *scriptDocker) {
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.labels["lifna-acme-redis"] = `{"lifna.site":"acme","lifna.redis_auth":"1","lifna.redis_image":"redis:7-alpine"}`
+}
+
+func indexOfCall(d *scriptDocker, prefix string) int {
+	for i, c := range d.calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestRedisReplacementPullsTheNewImageBeforeTouchingTheOldSidecar(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	oldRedisSidecar(d)
+	if _, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	pull, stop, run, ping, rm := indexOfCall(d, "pull -q valkey/valkey:9-alpine"), indexOfCall(d, "stop lifna-acme-redis"),
+		indexOfCall(d, "run -d --name lifna-acme-redis"), indexOfCall(d, "exec lifna-acme-redis sh -c"), indexOfCall(d, "rm -f lifna-acme-redis--prev")
+	if pull < 0 || stop < pull || run < stop || ping < run || rm < ping {
+		t.Fatalf("expected pull, stop, run, ping, remove previous in that order: %v", d.calls)
+	}
+	if !strings.Contains(d.calls[run], "--pull=never") || strings.Contains(strings.Join(d.calls, "\n"), "0123456789abcdef0123") {
+		t.Fatalf("run must not pull and the password must stay out of argv: %v", d.calls)
+	}
+}
+
+func TestRedisReplacementKeepsTheOldSidecarWhenTheRegistryIsDown(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	oldRedisSidecar(d)
+	d.failPull["valkey/valkey:9-alpine"] = true
+	rep := &nopReporter{}
+	if _, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), rep); err != nil {
+		t.Fatal(err)
+	}
+	if d.called("stop lifna-acme-redis") || d.called("rename") || d.called("run -d --name lifna-acme-redis") || !d.called("start lifna-acme-redis") {
+		t.Fatalf("the old sidecar should keep serving untouched: %v", d.calls)
+	}
+	if !strings.Contains(strings.Join(rep.logs, "\n"), "keeping the current cache sidecar") {
+		t.Fatalf("logs %v", rep.logs)
+	}
+}
+
+func TestRedisReplacementUsesACachedCopyWhenTheRegistryIsDown(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	oldRedisSidecar(d)
+	d.failPull["valkey/valkey:9-alpine"] = true
+	d.images["valkey/valkey:9-alpine"] = imageJSON("valkey/valkey:9-alpine")
+	if _, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("run -d --name lifna-acme-redis") {
+		t.Fatalf("expected the cached image to be used: %v", d.calls)
+	}
+}
+
+func TestRedisReplacementRollsBackWhenTheNewSidecarCannotStart(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	oldRedisSidecar(d)
+	d.failRunFor = "lifna-acme-redis"
+	_, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("err %v", err)
+	}
+	if !d.called("rename lifna-acme-redis--prev lifna-acme-redis") || indexOfCall(d, "start lifna-acme-redis") < indexOfCall(d, "rename lifna-acme-redis--prev") {
+		t.Fatalf("expected the old sidecar back under its name and started: %v", d.calls)
+	}
+	if !strings.Contains(d.labels["lifna-acme-redis"], "redis:7-alpine") {
+		t.Fatalf("the restored sidecar should be the old one: %s", d.labels["lifna-acme-redis"])
+	}
+}
+
+func TestRedisReplacementRollsBackWhenTheNewSidecarFailsItsHealthCheck(t *testing.T) {
+	PollInterval = 0
+	RedisHealthTimeout = 0
+	defer func() { RedisHealthTimeout = 30 * time.Second }()
+	d := newScript()
+	oldRedisSidecar(d)
+	d.pingReply = "NOAUTH Authentication required."
+	_, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "authenticated PING") {
+		t.Fatalf("err %v", err)
+	}
+	if !d.called("rm -f lifna-acme-redis") || !d.called("rename lifna-acme-redis--prev lifna-acme-redis") || !strings.Contains(d.labels["lifna-acme-redis"], "redis:7-alpine") {
+		t.Fatalf("expected a rollback: %v", d.calls)
+	}
+}
+
+func TestRedisReplacementRecoversFromAnInterruptedSwap(t *testing.T) {
+	PollInterval = 0
+	d := newScript()
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.labels["lifna-acme-redis--prev"] = `{"lifna.site":"acme","lifna.redis_auth":"1","lifna.redis_image":"valkey/valkey:9-alpine"}`
+	if _, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.called("rename lifna-acme-redis--prev lifna-acme-redis") || !d.called("start lifna-acme-redis") || d.called("run -d --name lifna-acme-redis") {
+		t.Fatalf("expected the retained sidecar to be restored: %v", d.calls)
+	}
+}
+
+func TestANewSidecarThatFailsItsHealthCheckIsReported(t *testing.T) {
+	PollInterval = 0
+	RedisHealthTimeout = 0
+	defer func() { RedisHealthTimeout = 30 * time.Second }()
+	d := newScript()
+	d.labels["lifna-acme-main"] = `{"lifna.site":"acme"}`
+	d.pingReply = "Could not connect"
+	_, err := Default(d)["environment.start@1"](context.Background(), ensureParams(t, nil), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "starting the cache sidecar") {
+		t.Fatalf("err %v", err)
 	}
 }
