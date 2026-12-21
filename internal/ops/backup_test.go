@@ -24,10 +24,11 @@ import (
 // restore commands record what they were fed.
 type streamDocker struct {
 	*scriptDocker
-	driver   string
-	probe    *ExecResult
-	payload  map[string][]byte
-	restored map[string][]byte
+	driver    string
+	probe     *ExecResult
+	probeArgs []string
+	payload   map[string][]byte
+	restored  map[string][]byte
 }
 
 func newStreamDocker() *streamDocker {
@@ -44,6 +45,7 @@ func newStreamDocker() *streamDocker {
 func (s *streamDocker) Exec(ctx context.Context, stdin []byte, args ...string) (ExecResult, error) {
 	if strings.Contains(strings.Join(args, " "), "->driver()") {
 		s.calls = append(s.calls, strings.Join(args[:4], " ")+" driver-probe")
+		s.probeArgs = args
 		if s.probe != nil {
 			return *s.probe, nil
 		}
@@ -325,34 +327,148 @@ func TestBackupOfASiteWithoutADatabaseSaysToFinishTheInstaller(t *testing.T) {
 	}
 }
 
-func TestBackupIgnoresNoticesDrushPrintsBeforeTheDriver(t *testing.T) {
+const deprecation = "Deprecated: Creation of dynamic property Foo::$bar is deprecated in /var/www/html/web/modules/contrib/foo/foo.module on line 12"
+
+func runBackup(t *testing.T, d *streamDocker) error {
+	t.Helper()
 	PollInterval = 0
-	d := newStreamDocker()
-	d.probe = &ExecResult{Stdout: []byte("\nDeprecated: Creation of dynamic property Foo::$bar is deprecated in /var/www/html/web/modules/contrib/foo/foo.module on line 12\n\n" + driverMarker + "mysql\n")}
 	_, srv := newBucket(t)
-	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{}); err != nil {
+	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
+	return err
+}
+
+func TestDriverProbeRunsDrushAsWwwDataFromTheProjectRoot(t *testing.T) {
+	d := newStreamDocker()
+	if err := runBackup(t, d); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", "lifna-acme-main", "sh", "-c", driverProbe}
+	if strings.Join(d.probeArgs, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("probe args %q", d.probeArgs)
+	}
+	if strings.Contains(driverProbe, "2>/dev/null") || strings.Contains(driverProbe, "|| true") {
+		t.Fatal("the probe must not hide drush failures")
+	}
+}
+
+func TestBackupIgnoresNoticesAroundTheDriverLine(t *testing.T) {
+	d := newStreamDocker()
+	d.probe = &ExecResult{Stdout: []byte("\n" + deprecation + "\n\n" + driverMarker + "mysql\n" + deprecation + "\n")}
+	if err := runBackup(t, d); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestBackupSaysWhyDrushCouldNotReportTheDriver(t *testing.T) {
-	PollInterval = 0
+func TestDriverMarkerMustBeItsOwnLine(t *testing.T) {
+	for name, stdout := range map[string]string{
+		"inside a notice":  "Notice: saw " + driverMarker + "mysql in the output\n",
+		"trailing garbage": driverMarker + "mysql and more\n",
+		"no value":         driverMarker + "\n",
+	} {
+		if driver, ok := probedDriver(stdout); driver == "mysql" {
+			t.Errorf("%s: accepted %q (%v)", name, driver, ok)
+		}
+	}
+	if driver, ok := probedDriver("  " + driverMarker + "mysql\r\n"); !ok || driver != "mysql" {
+		t.Fatalf("got %q %v", driver, ok)
+	}
+}
+
+func TestAFailedDrushNeverPassesEvenWithAMySQLMarker(t *testing.T) {
 	d := newStreamDocker()
-	d.probe = &ExecResult{ExitCode: 1, Stderr: []byte("In Connection.php line 82:\n  SQLSTATE[HY000] [2002] Connection refused\n")}
-	_, srv := newBucket(t)
-	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
-	if err == nil || !strings.Contains(err.Error(), "Connection refused") || strings.Contains(err.Error(), "installer") {
+	d.probe = &ExecResult{ExitCode: 1, Stdout: []byte(driverMarker + "mysql\n"), Stderr: []byte("PHP Fatal error: Allowed memory size exhausted\n")}
+	err := runBackup(t, d)
+	if err == nil || !strings.Contains(err.Error(), "exit 1") || !strings.Contains(err.Error(), "Allowed memory size") {
+		t.Fatalf("got %v", err)
+	}
+	if len(d.calls) > 0 && strings.Contains(strings.Join(d.calls, "\n"), "sql:dump") {
+		t.Fatal("dumped after a failed probe")
+	}
+}
+
+func TestFailedProbeExplainsFromStderrBeforeNoisyStdout(t *testing.T) {
+	d := newStreamDocker()
+	d.probe = &ExecResult{
+		ExitCode: 1,
+		Stdout:   []byte(deprecation + "\n" + deprecation + "\n"),
+		Stderr:   []byte("In Connection.php line 82:\n  SQLSTATE[HY000] [2002] Connection refused\n"),
+	}
+	err := runBackup(t, d)
+	if err == nil || !strings.Contains(err.Error(), "Connection refused") || strings.Contains(err.Error(), "Deprecated") || strings.Contains(err.Error(), "installer") {
 		t.Fatalf("got %v", err)
 	}
 }
 
+func TestFailedProbeFallsBackToStdout(t *testing.T) {
+	d := newStreamDocker()
+	d.probe = &ExecResult{ExitCode: 255, Stdout: []byte("Drush command terminated abnormally.\n")}
+	if err := runBackup(t, d); err == nil || !strings.Contains(err.Error(), "exit 255: Drush command terminated abnormally.") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestProbeDiagnosticsAreBoundedAndMaskCredentials(t *testing.T) {
+	stderr := strings.Repeat("noise line\n", 50) +
+		"PDOException: connect to mysql://drupal:hunter2@db.internal/drupal failed\n" +
+		"settings: 'password' => 'hunter2', 'host' => 'db'\n" +
+		"retry with --db-url=mysql://root:s3cret@127.0.0.1/x " + strings.Repeat("y", 2000) + "\n"
+	got := probeDiagnostic(ExecResult{ExitCode: 1, Stderr: []byte(stderr)})
+	if strings.Contains(got, "hunter2") || strings.Contains(got, "s3cret") {
+		t.Fatalf("leaked a credential: %s", got)
+	}
+	if len(got) > maxDiagnosticBytes+32 {
+		t.Fatalf("diagnostic is %d bytes", len(got))
+	}
+	if got := probeDiagnostic(ExecResult{ExitCode: 3}); got != "exit 3" {
+		t.Fatalf("empty diagnostic %q", got)
+	}
+}
+
 func TestBackupNamesADriverThatIsNotMariaDB(t *testing.T) {
-	PollInterval = 0
 	d := newStreamDocker()
 	d.driver = "sqlite"
-	_, srv := newBucket(t)
-	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
-	if err == nil || !strings.Contains(err.Error(), "sqlite") {
+	if err := runBackup(t, d); err == nil || !strings.Contains(err.Error(), "sqlite") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestDumpKeepsDrushOutputOutOfTheArchive(t *testing.T) {
+	if !strings.Contains(mysqlDump, `--result-file="$tmp" >&2`) || strings.Contains(mysqlDump, `sql:dump > "$tmp"`) {
+		t.Fatalf("drush's stdout can reach the SQL or the archive stream:\n%s", mysqlDump)
+	}
+}
+
+func TestRestoreSucceedsWithNoisyDrushOutput(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	d.probe = &ExecResult{Stdout: []byte(deprecation + "\n" + driverMarker + "mysql\n" + deprecation + "\n")}
+	if _, err := environmentRestore(d, srv.Client())(context.Background(), restoreParams(srv, store, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(d.restored["db"], d.payload["db"]) || !bytes.Equal(d.restored["files"], d.payload["files"]) {
+		t.Fatalf("restore fed %v", d.restored)
+	}
+}
+
+func TestFailedProbeStopsRestoreBeforeAnythingDestructive(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	store, srv := newBucket(t)
+	key := backupKey(t)
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, key, nil), &nopReporter{}); err != nil {
+		t.Fatal(err)
+	}
+	d.calls = nil
+	d.probe = &ExecResult{ExitCode: 1, Stdout: []byte(driverMarker + "mysql\n"), Stderr: []byte("SQLSTATE[HY000] [2002] Connection refused\n")}
+	if _, err := environmentRestore(d, srv.Client())(context.Background(), restoreParams(srv, store, key, nil), &nopReporter{}); err == nil {
+		t.Fatal("restored after a failed probe")
+	}
+	if len(d.restored) != 0 || strings.Contains(strings.Join(d.calls, "\n"), "sql:drop") {
+		t.Fatalf("site was touched: restored %v calls %v", d.restored, d.calls)
 	}
 }

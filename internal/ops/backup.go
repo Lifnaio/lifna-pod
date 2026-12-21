@@ -154,11 +154,13 @@ const driverProbe = `vendor/bin/drush php:eval 'echo "\nlifna-db-driver:" . \Dru
 const driverMarker = "lifna-db-driver:"
 
 // mysqlDump goes through drush, which reads the credentials from Drupal's own settings, so the
-// Pod never handles the database password. drush dumps MySQL with --single-transaction.
+// Pod never handles the database password. drush dumps MySQL with --single-transaction. The dump
+// goes straight to a file and drush's own stdout to stderr, so PHP notices printed while drush
+// boots can't end up in the SQL or in front of the gzip stream.
 const mysqlDump = `set -e
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-vendor/bin/drush sql:dump > "$tmp"
+vendor/bin/drush sql:dump --result-file="$tmp" >&2
 test -s "$tmp"
 gzip -c "$tmp"`
 
@@ -191,9 +193,13 @@ mv "$source_dir" "$sites_default/files"`
 
 // checkMariaDB makes sure Drupal is installed on MariaDB, the only database Lifna runs.
 func checkMariaDB(ctx context.Context, d Docker, container string) error {
-	res, err := d.Exec(ctx, nil, "exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", driverProbe)
+	res, err := d.Exec(ctx, nil, driverProbeArgs(container)...)
 	if err != nil {
 		return err
+	}
+	// A failed drush never passes, whatever it printed before failing.
+	if res.ExitCode != 0 {
+		return fmt.Errorf("drush could not report the database driver: %s", probeDiagnostic(res))
 	}
 	driver, found := probedDriver(string(res.Stdout))
 	switch {
@@ -201,27 +207,47 @@ func checkMariaDB(ctx context.Context, d Docker, container string) error {
 		return nil
 	case found && driver != "":
 		return fmt.Errorf("this environment's Drupal uses the %s database driver, not MariaDB", driver)
-	case res.ExitCode != 0:
-		detail := strings.TrimSpace(lastLines(string(res.Stderr)+"\n"+string(res.Stdout), 3))
-		if detail == "" {
-			detail = fmt.Sprintf("exit %d", res.ExitCode)
-		}
-		return fmt.Errorf("drush could not report the database driver: %s", detail)
 	default:
 		return errors.New("this environment has no MariaDB database yet; finish the Drupal installer first")
 	}
 }
 
+func driverProbeArgs(container string) []string {
+	return []string{"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", driverProbe}
+}
+
+// probedDriver reads the driver from the last line that is exactly the marker and a value.
 func probedDriver(stdout string) (string, bool) {
-	i := strings.LastIndex(stdout, driverMarker)
-	if i < 0 {
-		return "", false
+	lines := strings.Split(stdout, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if value, ok := strings.CutPrefix(line, driverMarker); ok && driverName.MatchString(value) {
+			return value, true
+		}
 	}
-	rest := stdout[i+len(driverMarker):]
-	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-		rest = rest[:nl]
+	return "", false
+}
+
+var driverName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+const maxDiagnosticBytes = 500
+
+// probeDiagnostic explains a failed probe from stderr, or stdout when stderr is empty. Drupal's
+// exceptions can quote connection settings, so anything credential-shaped is masked before it
+// goes to Core.
+func probeDiagnostic(res ExecResult) string {
+	text := lastLines(string(res.Stderr), 3)
+	if text == "" {
+		text = lastLines(string(res.Stdout), 3)
 	}
-	return strings.TrimSpace(rest), true
+	text = redactCredentials(text)
+	if len(text) > maxDiagnosticBytes {
+		text = "…" + strings.ToValidUTF8(text[len(text)-maxDiagnosticBytes:], "")
+	}
+	if text == "" {
+		return fmt.Sprintf("exit %d", res.ExitCode)
+	}
+	return fmt.Sprintf("exit %d: %s", res.ExitCode, text)
 }
 
 func lastLines(s string, n int) string {
@@ -234,11 +260,17 @@ func lastLines(s string, n int) string {
 	if len(keep) > n {
 		keep = keep[len(keep)-n:]
 	}
-	out := strings.Join(keep, " / ")
-	if len(out) > 500 {
-		out = out[len(out)-500:]
-	}
-	return out
+	return strings.Join(keep, " / ")
+}
+
+var (
+	urlUserinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
+	secretPair  = regexp.MustCompile(`(?i)((?:password|passwd|pass|pwd|secret|token)['"]?\s*(?:=>|=|:)\s*)('[^']*'|"[^"]*"|[^\s,;)]+)`)
+)
+
+func redactCredentials(s string) string {
+	s = urlUserinfo.ReplaceAllString(s, "$1…@")
+	return secretPair.ReplaceAllString(s, "$1…")
 }
 
 func environmentReady(ctx context.Context, d Docker, p *backupParams) (string, error) {
