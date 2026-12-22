@@ -125,6 +125,7 @@ func Default(d Docker, opts ...Option) Registry {
 	}
 	if st != nil {
 		reg[RefreshRunnerCapability] = environmentRefreshRunner(d, st)
+		reg[RefreshRunnerGitCapability] = environmentRefreshRunner(d, st)
 	}
 	if sd, ok := d.(StreamDocker); ok {
 		// No overall timeout: large archives take a while, and the job's own deadline stops them.
