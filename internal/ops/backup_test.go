@@ -319,11 +319,28 @@ func TestBackupAndRestoreGoThroughDrush(t *testing.T) {
 func TestBackupOfASiteWithoutADatabaseSaysToFinishTheInstaller(t *testing.T) {
 	PollInterval = 0
 	d := newStreamDocker()
-	d.driver = ""
+	d.probe = &ExecResult{ExitCode: 1, Stderr: []byte("In Database.php line 498:\n  The specified database connection is not defined: default\n")}
 	_, srv := newBucket(t)
 	_, err := environmentBackup(d, srv.Client())(context.Background(), backupParamsJSON(srv, backupKey(t), nil), &nopReporter{})
 	if err == nil || !strings.Contains(err.Error(), "finish the Drupal installer") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestASilentProbeIsNotReportedAsAMissingDatabase(t *testing.T) {
+	for name, res := range map[string]ExecResult{
+		"no output":    {},
+		"only notices": {Stdout: []byte(deprecation + "\n")},
+	} {
+		d := newStreamDocker()
+		d.probe = &res
+		err := runBackup(t, d)
+		if err == nil || strings.Contains(err.Error(), "installer") || !strings.Contains(err.Error(), "finished without reporting the database driver: exit 0") {
+			t.Fatalf("%s: got %v", name, err)
+		}
+		if strings.Contains(strings.Join(d.calls, "\n"), "sql:dump") {
+			t.Fatalf("%s: dumped after a failed probe", name)
+		}
 	}
 }
 

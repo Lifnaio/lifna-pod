@@ -199,6 +199,9 @@ func checkMariaDB(ctx context.Context, d Docker, container string) error {
 	}
 	// A failed drush never passes, whatever it printed before failing.
 	if res.ExitCode != 0 {
+		if noDatabaseConfigured(res) {
+			return errors.New("this environment has no MariaDB database yet; finish the Drupal installer first")
+		}
 		return fmt.Errorf("drush could not report the database driver: %s", probeDiagnostic(res))
 	}
 	driver, found := probedDriver(string(res.Stdout))
@@ -208,9 +211,19 @@ func checkMariaDB(ctx context.Context, d Docker, container string) error {
 	case found && driver != "":
 		return fmt.Errorf("this environment's Drupal uses the %s database driver, not MariaDB", driver)
 	default:
-		return errors.New("this environment has no MariaDB database yet; finish the Drupal installer first")
+		// Drush says nothing and exits 0 when the site's own code ends the request early, so this
+		// is not evidence that the database is missing.
+		return fmt.Errorf("drush finished without reporting the database driver: %s", probeDiagnostic(res))
 	}
 }
+
+// noDatabaseConfigured recognises Drupal's ConnectionNotDefinedException, the only answer that
+// means settings.php has no database at all.
+func noDatabaseConfigured(res ExecResult) bool {
+	return bytes.Contains(res.Stderr, []byte(connectionNotDefined)) || bytes.Contains(res.Stdout, []byte(connectionNotDefined))
+}
+
+const connectionNotDefined = "The specified database connection is not defined"
 
 func driverProbeArgs(container string) []string {
 	return []string{"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", driverProbe}
