@@ -45,6 +45,8 @@ type Agent struct {
 	Downloads *http.Client
 	Logger    *slog.Logger
 	Now       func() time.Time
+	// JobKeepAlive is how often a running job reports to Core. Tests shorten it.
+	JobKeepAlive time.Duration
 	// Arch picks the release binary an upgrade downloads.
 	Arch string
 	// RebootRequiredFile is reported to Core so it can show a restart is pending.
@@ -65,6 +67,7 @@ func New(store state.Store) *Agent {
 		Downloads:          &http.Client{Timeout: 10 * time.Minute},
 		Logger:             slog.Default(),
 		Now:                time.Now,
+		JobKeepAlive:       jobKeepAlive,
 		Arch:               runtime.GOARCH,
 		RebootRequiredFile: hostcfg.RebootRequiredFile,
 	}
