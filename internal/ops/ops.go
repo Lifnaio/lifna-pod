@@ -116,6 +116,7 @@ func Default(d Docker, opts ...Option) Registry {
 		"environment.ensure@1": guarded(st, true, environmentEnsure(d)),
 		"environment.start@1":  guarded(st, true, environmentStart(d)),
 		"environment.stop@1":   guarded(st, true, environmentStop(d)),
+		LimitsCapability:       guarded(st, true, environmentLimits(d)),
 		"environment.drush@1":  guarded(st, false, environmentDrush(d)),
 		"resources.remove@1":   guarded(st, false, resourcesRemove(d)),
 		"database.ensure@1":    databaseEnsure(d),
