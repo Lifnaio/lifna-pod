@@ -23,6 +23,10 @@ import (
 
 const resultCacheTTL = 24 * time.Hour
 
+// jobKeepAlive is how often a running job tells Core it is still going. Core gives up on a job it
+// hasn't heard from for its lease (two minutes by default), and one step can take far longer.
+const jobKeepAlive = 30 * time.Second
+
 // runJobs polls Core for signed jobs and runs them one at a time.
 func (a *Agent) runJobs(ctx context.Context, st state.State) {
 	pub, err := base64.StdEncoding.DecodeString(st.JobSigningPublicKey)
@@ -115,7 +119,9 @@ func (a *Agent) execute(ctx context.Context, st state.State, key ed25519.Private
 	rep := &reporter{agent: a, ctx: ctx, st: st, key: key, jobID: job.JobID, cancel: cancel}
 	rep.Log("info", "started "+capability)
 
+	stopKeepAlive := rep.keepAlive(a.JobKeepAlive)
 	result, runErr := handler(runCtx, job.Params, rep)
+	stopKeepAlive()
 	rep.flush()
 
 	var res protocol.JobResult
@@ -211,6 +217,7 @@ type reporter struct {
 	key      ed25519.PrivateKey
 	jobID    string
 	cancel   context.CancelFunc
+	sending  sync.Mutex // one event at a time: Core drops an event that arrives after a later one
 	mu       sync.Mutex
 	seq      int
 	step     string
@@ -242,7 +249,35 @@ func (r *reporter) cancelled() bool {
 	return r.stopped
 }
 
+// keepAlive repeats the current step to Core until the returned function is called, which also
+// lets a cancel reach a job in the middle of a long step.
+func (r *reporter) keepAlive(every time.Duration) (stop func()) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-r.ctx.Done():
+				return
+			case <-t.C:
+				r.flush()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
+}
+
 func (r *reporter) flush() {
+	r.sending.Lock()
+	defer r.sending.Unlock()
 	r.mu.Lock()
 	r.seq++
 	ev := protocol.JobEvent{Sequence: r.seq, Progress: r.progress, Step: r.step, Logs: r.logs}

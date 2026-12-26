@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lifnaio/lifna-pod/internal/ops"
 	"github.com/lifnaio/lifna-pod/internal/protocol"
@@ -200,6 +201,76 @@ func TestAFailedJobStillReportsWhatTheOperationLeftBehind(t *testing.T) {
 	}
 	res := core.results["01JOBRRRRRRRRRRRRRRRRRRRRR"]
 	if res.Status != "failed" || res.Error != "rolled back" || res.Result["outcome"] != "rolled_back" {
+		t.Fatalf("res %+v", res)
+	}
+}
+
+func TestLongStepKeepsReportingToCore(t *testing.T) {
+	core := newJobCore(t)
+	reported := func() int {
+		core.mu.Lock()
+		defer core.mu.Unlock()
+		return len(core.events)
+	}
+	registry := ops.Registry{"test.slow@1": func(ctx context.Context, _ json.RawMessage, r ops.Reporter) (map[string]any, error) {
+		r.Progress("restore files", 80)
+		start := reported()
+		for reported() < start+3 {
+			select {
+			case <-ctx.Done():
+				return nil, errors.New("nothing was reported during the step")
+			case <-time.After(time.Millisecond):
+			}
+		}
+		return map[string]any{}, nil
+	}}
+	a, st, srv := jobAgent(t, core, registry)
+	defer srv.Close()
+	a.JobKeepAlive = 5 * time.Millisecond
+	slow := job("01JOBSLOWAAAAAAAAAAAAAAAAA", "test.slow", `{}`)
+	slow["timeout_seconds"] = 5
+	core.queue(slow, nil)
+
+	if _, err := a.PollOnce(context.Background(), st, core.signKey.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	if res := core.results["01JOBSLOWAAAAAAAAAAAAAAAAA"]; res.Status != "succeeded" {
+		t.Fatalf("res %+v", res)
+	}
+	for i, ev := range core.events {
+		if ev.Sequence != i+1 {
+			t.Fatalf("event sequence %d at %d", ev.Sequence, i)
+		}
+	}
+	if last := core.events[len(core.events)-1]; last.Step != "restore files" || last.Progress == nil || *last.Progress != 80 {
+		t.Fatalf("keep-alive lost the step: %+v", last)
+	}
+	count := reported()
+	time.Sleep(20 * time.Millisecond)
+	if reported() != count {
+		t.Fatal("still reporting after the job finished")
+	}
+}
+
+func TestCancelReachesAJobInTheMiddleOfAStep(t *testing.T) {
+	core := newJobCore(t)
+	registry := ops.Registry{"test.stuck@1": func(ctx context.Context, _ json.RawMessage, r ops.Reporter) (map[string]any, error) {
+		r.Progress("restore files", 80)
+		core.mu.Lock()
+		core.cancel = true
+		core.mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	a, st, srv := jobAgent(t, core, registry)
+	defer srv.Close()
+	a.JobKeepAlive = 5 * time.Millisecond
+	stuck := job("01JOBSTUCKAAAAAAAAAAAAAAAA", "test.stuck", `{}`)
+	stuck["timeout_seconds"] = 5
+	core.queue(stuck, nil)
+
+	_, _ = a.PollOnce(context.Background(), st, core.signKey.Public().(ed25519.PublicKey))
+	if res := core.results["01JOBSTUCKAAAAAAAAAAAAAAAA"]; res.Status != "cancelled" {
 		t.Fatalf("res %+v", res)
 	}
 }
