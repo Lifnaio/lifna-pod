@@ -296,6 +296,26 @@ func ownedBy(ctx context.Context, d Docker, name, site string) (bool, error) {
 	return true, nil
 }
 
+// volumeOwnedBy refuses a volume labelled for another site. Volumes from before labels, and ones
+// that don't exist, pass on their name alone.
+func volumeOwnedBy(ctx context.Context, d Docker, name, site string) error {
+	out, err := d.Run(ctx, "volume", "inspect", "--format", "{{json .Labels}}", name)
+	if err != nil {
+		if isNoSuch(err) {
+			return nil
+		}
+		return err
+	}
+	labels := map[string]string{}
+	if err := json.Unmarshal(out, &labels); err != nil {
+		return fmt.Errorf("docker volume inspect labels: %w", err)
+	}
+	if owner := labels["lifna.site"]; owner != "" && owner != site {
+		return fmt.Errorf("%s belongs to another site, not %s", name, site)
+	}
+	return nil
+}
+
 // withEnvFile writes vars to a 0600 file for `docker run --env-file`, so values never appear in
 // the host's process list, and removes it afterwards.
 func withEnvFile(vars map[string]string, fn func(path string) error) error {
@@ -923,6 +943,12 @@ func resourcesRemove(d Docker) Handler {
 		for _, v := range p.Volumes {
 			if !volumeName.MatchString(v) || !strings.HasPrefix(v, prefix) {
 				return nil, fmt.Errorf("volume %q is not named for site %s", v, p.Site)
+			}
+		}
+		// Checked before anything is removed, so a refusal leaves the site whole.
+		for _, v := range p.Volumes {
+			if err := volumeOwnedBy(ctx, d, v, p.Site); err != nil {
+				return nil, err
 			}
 		}
 		removed := []string{}
