@@ -460,6 +460,9 @@ func TestEnsureKeepsMeilisearchOnTheSameImage(t *testing.T) {
 	if !d.called("start lifna-acme-main-meilisearch") || d.called("rm -f lifna-acme-main-meilisearch") {
 		t.Fatalf("calls %v", d.calls)
 	}
+	if !d.called("update --memory 512m --memory-swap 512m lifna-acme-main-meilisearch") {
+		t.Fatalf("a running search engine must take the current memory limit: %v", d.calls)
+	}
 }
 
 func TestEnsureRemovesMeilisearchWhenTurnedOff(t *testing.T) {
