@@ -24,6 +24,8 @@ type scriptDocker struct {
 	images     map[string]string // reference -> JSON from docker image inspect
 	failPull   map[string]bool   // references whose pull fails as if the registry were down
 	pingReply  string            // what the cache sidecar answers; "" means PONG
+	// volume -> JSON labels
+	volumeLabels map[string]string
 }
 
 func newScript() *scriptDocker {
@@ -41,6 +43,14 @@ func imageJSON(ref string) string {
 func (s *scriptDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 	s.calls = append(s.calls, strings.Join(args, " "))
 	switch args[0] {
+	case "volume":
+		if args[1] == "inspect" {
+			name := args[len(args)-1]
+			if l, ok := s.volumeLabels[name]; ok {
+				return []byte(l), nil
+			}
+			return nil, errors.New("Error response from daemon: get " + name + ": no such volume")
+		}
 	case "image":
 		ref := args[len(args)-1]
 		if img, ok := s.images[ref]; ok {
@@ -360,6 +370,24 @@ func TestRemoveOnlyTouchesTheNamedSite(t *testing.T) {
 	}
 	if got := res["removed"].([]string); len(got) != 2 || !d.called("rm -f lifna-acme-main") || !d.called("volume rm -f lifna-acme-main-7-data") {
 		t.Fatalf("removed %v calls %v", got, d.calls)
+	}
+}
+
+func TestRemoveRefusesAVolumeLabelledForAnotherSite(t *testing.T) {
+	d := newScript()
+	d.labels["lifna-acme-shop-main"] = `{"lifna.site":"acme"}`
+	d.volumeLabels = map[string]string{"lifna-acme-shop-main-9-data": `{"lifna.site":"acme-shop"}`}
+	params := `{"site":"acme","containers":["lifna-acme-shop-main"],"volumes":["lifna-acme-shop-main-9-data"]}`
+	if _, err := Default(d)["resources.remove@1"](context.Background(), json.RawMessage(params), &nopReporter{}); err == nil {
+		t.Fatal("expected refusal")
+	}
+	if d.called("rm -f lifna-acme-shop-main") || d.called("volume rm -f lifna-acme-shop-main-9-data") {
+		t.Fatalf("something was removed: %v", d.calls)
+	}
+
+	d.volumeLabels["lifna-acme-shop-main-9-data"] = "null"
+	if _, err := Default(d)["resources.remove@1"](context.Background(), json.RawMessage(params), &nopReporter{}); err != nil {
+		t.Fatalf("an unlabelled volume should still be removed: %v", err)
 	}
 }
 
