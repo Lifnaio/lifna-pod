@@ -33,6 +33,14 @@ This is an early release. The agent enrols with Core, reports health and capacit
 | `environment.backup@1` | Dumps the environment's MariaDB database with `drush sql:dump` (single transaction; drush reads the credentials from Drupal's settings, so the Pod never handles the database password) and a tarball of `sites/default/files`, encrypts both on the Pod and uploads them to presigned object storage URLs Core hands over. |
 | `agent.upgrade@1` | Downloads a newer agent release, checks it against the SHA-256 in the signed job and hands it to the root updater (below). Only advertised on Pods where the updater is installed. |
 | `environment.restore@1` | Downloads a backup from presigned URLs, checks its SHA-256, decrypts it and checks the gzip stream, and only then replaces the database and files. |
+| `environment.export@1` | Copies the database, public files or both to presigned URLs as plain gzip, for a developer to pull. With `scrub`, personal data is removed first (below) and nothing is uploaded if that fails. |
+| `environment.import@1` | Replaces the database, public files or both with an upload from a developer. Checks the SHA-256 and free disk, refuses links and paths outside `files/`, and imports the database into a temporary one first. The result's `changed` says whether the site was touched. |
+
+## Developer copies
+
+`environment.export` and `environment.import` never pass through Core either. Their archives are not sealed, because the developer's own machine reads and writes them; Core deletes them afterwards.
+
+To scrub a copy, the Pod loads the dump into a temporary database in the site's own MariaDB, empties caches, sessions, logs and other working tables, runs the rules Core sent and dumps the result. The live database is only read. Rules and uploaded dumps run as a temporary user that can reach only the temporary database, in a client that runs as `nobody` in sandbox mode. A rule may be skipped only when its table doesn't exist. Any other failure stops the copy.
 
 ## Backups
 

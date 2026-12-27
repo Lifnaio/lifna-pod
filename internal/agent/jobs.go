@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -155,7 +156,22 @@ func (a *Agent) setBusy(on bool) {
 	_ = os.Remove(path)
 }
 
+// maxErrorLength is what Core accepts. It refuses a longer report altogether, and then waits for the
+// job until it times out.
+const maxErrorLength = 4000
+
+// shortenError keeps both ends: the start says which step failed, and the end is where a command says why.
+func shortenError(message string) string {
+	text := []rune(strings.ToValidUTF8(message, ""))
+	if len(text) <= maxErrorLength {
+		return string(text)
+	}
+	const start = 500
+	return string(text[:start]) + "…" + string(text[len(text)-(maxErrorLength-start-1):])
+}
+
 func (a *Agent) complete(ctx context.Context, st state.State, key ed25519.PrivateKey, jobID string, res protocol.JobResult) error {
+	res.Error = shortenError(res.Error)
 	body, err := json.Marshal(res)
 	if err != nil {
 		return err

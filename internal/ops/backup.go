@@ -75,6 +75,19 @@ type transfer struct {
 	URL     string     `json:"url"`
 	Headers headerList `json:"headers"`
 	SHA256  string     `json:"sha256"`
+	Bytes   int64      `json:"bytes"`
+}
+
+func (t transfer) validate() error {
+	if err := checkTransferURL(t.URL); err != nil {
+		return err
+	}
+	for name := range t.Headers {
+		if !headerName.MatchString(name) || strings.EqualFold(name, "host") || strings.EqualFold(name, "content-length") {
+			return errors.New("has a header Pods do not send")
+		}
+	}
+	return nil
 }
 
 // headerList also accepts [], which is how PHP encodes an empty map.
@@ -117,13 +130,8 @@ func (p *backupParams) validate(field string) ([]byte, error) {
 		if !ok {
 			return nil, fmt.Errorf("params.%s must have db and files", field)
 		}
-		if err := checkTransferURL(t.URL); err != nil {
+		if err := t.validate(); err != nil {
 			return nil, fmt.Errorf("params.%s.%s: %w", field, kind, err)
-		}
-		for name := range t.Headers {
-			if !headerName.MatchString(name) || strings.EqualFold(name, "host") || strings.EqualFold(name, "content-length") {
-				return nil, fmt.Errorf("params.%s.%s has a header Pods do not send", field, kind)
-			}
 		}
 		if field == "downloads" && !sha256Hex.MatchString(t.SHA256) {
 			return nil, fmt.Errorf("params.downloads.%s.sha256 is required", kind)
@@ -174,22 +182,43 @@ vendor/bin/drush sql:cli < "$tmp"`
 
 const filesArchive = `set -e
 mkdir -p "$1/sites/default/files"
-tar -czf - -C "$1/sites/default" files`
+tar -czf - --exclude='files/.lifna-restore.*' -C "$1/sites/default" files`
 
-// filesRestore matches Core's own restore, so a Pod accepts archives from either side.
+// filesRestore accepts archives from either side: a Pod's own, and the layouts Core has used. It
+// unpacks inside the files folder and swaps what is in it, because Drupal makes sites/default
+// read-only and then the folder itself can't be removed or replaced. Making folders writable is only
+// tried: files that root left behind can't be changed, but they can be deleted.
 const filesRestore = `set -e
-sites_default="$1/sites/default"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$sites_default"
+files="$1/sites/default/files"
+mkdir -p "$files"
+tmp="$(mktemp -d "$files/.lifna-restore.XXXXXX")"
+trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 tar -xzf - -C "$tmp"
 source_dir=""
 for candidate in "$tmp/files" "$tmp/web/sites/default/files" "$tmp/public_html/sites/default/files" "$tmp/sites/default/files"; do
     if [ -d "$candidate" ]; then source_dir="$candidate"; break; fi
 done
 if [ -z "$source_dir" ]; then echo "Files archive did not contain a Drupal files directory." >&2; exit 1; fi
-rm -rf "$sites_default/files"
-mv "$source_dir" "$sites_default/files"`
+find "$files" -mindepth 1 -maxdepth 1 ! -path "$tmp" -exec chmod -R u+w {} + 2>/dev/null || true
+find "$files" -mindepth 1 -maxdepth 1 ! -path "$tmp" -exec rm -rf {} +
+chmod -R u+w "$source_dir"
+find "$source_dir" -mindepth 1 -maxdepth 1 -exec mv -t "$files" {} +`
+
+func dbDumpArgs(container string) []string {
+	return []string{"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", mysqlDump}
+}
+
+func filesArchiveArgs(container, docroot string) []string {
+	return []string{"exec", "-u", "www-data", container, "sh", "-c", filesArchive, "sh", docroot}
+}
+
+func dbRestoreArgs(container string) []string {
+	return []string{"exec", "-i", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", container, "sh", "-c", mysqlRestore}
+}
+
+func filesRestoreArgs(container, docroot string) []string {
+	return []string{"exec", "-i", "-u", "www-data", container, "sh", "-c", filesRestore, "sh", docroot}
+}
 
 // checkMariaDB makes sure Drupal is installed on MariaDB, the only database Lifna runs.
 func checkMariaDB(ctx context.Context, d Docker, container string) error {
@@ -323,8 +352,8 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		defer os.RemoveAll(dir)
 
 		commands := map[string][]string{
-			"db":    {"exec", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", p.Container, "sh", "-c", mysqlDump},
-			"files": {"exec", "-u", "www-data", p.Container, "sh", "-c", filesArchive, "sh", docroot},
+			"db":    dbDumpArgs(p.Container),
+			"files": filesArchiveArgs(p.Container, docroot),
 		}
 		result := map[string]any{}
 		for i, kind := range archiveKinds {
@@ -481,8 +510,8 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 			kind string
 			args []string
 		}{
-			{"db", []string{"exec", "-i", "-u", "www-data", "-w", "/var/www/html", "-e", "HOME=/tmp", p.Container, "sh", "-c", mysqlRestore}},
-			{"files", []string{"exec", "-i", "-u", "www-data", p.Container, "sh", "-c", filesRestore, "sh", docroot}},
+			{"db", dbRestoreArgs(p.Container)},
+			{"files", filesRestoreArgs(p.Container, docroot)},
 		}
 		for i, step := range steps {
 			r.Progress("restore "+step.kind, 60+i*20)
@@ -506,34 +535,9 @@ func environmentRestore(d StreamDocker, client *http.Client) Handler {
 
 // fetchAndOpen downloads one archive, checks its hash, decrypts it and checks the gzip stream.
 func fetchAndOpen(ctx context.Context, client *http.Client, t transfer, dir, kind string, key []byte, keyID uint64) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
-	if err != nil {
-		return "", err
-	}
-	for k, v := range t.Headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", errors.New(redactURL(err.Error()))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("storage answered HTTP %d", resp.StatusCode)
-	}
 	encPath := dir + "/" + kind + ".enc"
-	enc, err := os.OpenFile(encPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
+	if err := download(ctx, client, t, encPath); err != nil {
 		return "", err
-	}
-	hash := sha256.New()
-	_, err = io.Copy(io.MultiWriter(enc, hash), resp.Body)
-	enc.Close()
-	if err != nil {
-		return "", err
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != t.SHA256 {
-		return "", errors.New("download does not match the backup's checksum")
 	}
 
 	plainPath := dir + "/" + kind + ".gz"
