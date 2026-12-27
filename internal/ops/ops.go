@@ -133,6 +133,8 @@ func Default(d Docker, opts ...Option) Registry {
 		client := &http.Client{Transport: http.DefaultTransport}
 		reg["environment.backup@1"] = guarded(st, false, environmentBackup(sd, client))
 		reg["environment.restore@1"] = guarded(st, true, environmentRestore(sd, client))
+		reg["environment.export@1"] = guarded(st, false, environmentExport(sd, client))
+		reg["environment.import@1"] = guarded(st, true, environmentImport(sd, client))
 	}
 	return reg
 }
