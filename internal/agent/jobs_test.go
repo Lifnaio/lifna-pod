@@ -205,6 +205,22 @@ func TestAFailedJobStillReportsWhatTheOperationLeftBehind(t *testing.T) {
 	}
 }
 
+func TestALongErrorIsShortenedToWhatCoreAccepts(t *testing.T) {
+	core := newJobCore(t)
+	a, st, srv := jobAgent(t, core, ops.Registry{"test.fail@1": func(context.Context, json.RawMessage, ops.Reporter) (map[string]any, error) {
+		return nil, errors.New("db restore: " + strings.Repeat("é", 9000) + " the reason")
+	}})
+	defer srv.Close()
+	core.queue(job("j1", "test.fail", `{}`), nil)
+	if _, err := a.PollOnce(context.Background(), st, core.signKey.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	got := core.results["j1"].Error
+	if n := len([]rune(got)); n != maxErrorLength || !strings.HasPrefix(got, "db restore: ") || !strings.HasSuffix(got, " the reason") {
+		t.Fatalf("got %d characters: %.40s…", n, got)
+	}
+}
+
 func TestLongStepKeepsReportingToCore(t *testing.T) {
 	core := newJobCore(t)
 	reported := func() int {

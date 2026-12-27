@@ -186,7 +186,8 @@ tar -czf - --exclude='files/.lifna-restore.*' -C "$1/sites/default" files`
 
 // filesRestore accepts archives from either side: a Pod's own, and the layouts Core has used. It
 // unpacks inside the files folder and swaps what is in it, because Drupal makes sites/default
-// read-only and then the folder itself can't be removed or replaced.
+// read-only and then the folder itself can't be removed or replaced. Making folders writable is only
+// tried: files that root left behind can't be changed, but they can be deleted.
 const filesRestore = `set -e
 files="$1/sites/default/files"
 mkdir -p "$files"
@@ -198,7 +199,8 @@ for candidate in "$tmp/files" "$tmp/web/sites/default/files" "$tmp/public_html/s
     if [ -d "$candidate" ]; then source_dir="$candidate"; break; fi
 done
 if [ -z "$source_dir" ]; then echo "Files archive did not contain a Drupal files directory." >&2; exit 1; fi
-find "$files" -mindepth 1 -maxdepth 1 ! -path "$tmp" -exec chmod -R u+w {} + -exec rm -rf {} +
+find "$files" -mindepth 1 -maxdepth 1 ! -path "$tmp" -exec chmod -R u+w {} + 2>/dev/null || true
+find "$files" -mindepth 1 -maxdepth 1 ! -path "$tmp" -exec rm -rf {} +
 chmod -R u+w "$source_dir"
 find "$source_dir" -mindepth 1 -maxdepth 1 -exec mv -t "$files" {} +`
 
