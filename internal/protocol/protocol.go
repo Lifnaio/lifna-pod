@@ -67,6 +67,18 @@ type Report struct {
 	// RebootRequired means an installed security update waits for the nightly restart.
 	RebootRequired bool           `json:"reboot_required"`
 	AgentUpgrade   *UpgradeStatus `json:"agent_upgrade,omitempty"`
+	// Services is each Lifna container's use, sent with one heartbeat every five minutes.
+	Services []ServiceUsage `json:"services,omitempty"`
+}
+
+// ServiceUsage is what one container used since the previous reading.
+type ServiceUsage struct {
+	Container string `json:"container"`
+	// CPUPercent is the average since the last reading, where 100 is one full core.
+	CPUPercent  float64 `json:"cpu_percent"`
+	MemoryBytes uint64  `json:"memory_bytes"`
+	// MemoryLimitBytes is 0 for a container without a cap.
+	MemoryLimitBytes uint64 `json:"memory_limit_bytes"`
 }
 
 // UpgradeStatus is the outcome of the Pod's last self-upgrade: succeeded, failed or rolled_back.

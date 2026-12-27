@@ -24,6 +24,7 @@ import (
 func testAgent(t *testing.T) *Agent {
 	a := New(state.Store{Dir: t.TempDir()})
 	a.Facts = facts.Collector{ProcDir: t.TempDir(), DiskPath: t.TempDir()}
+	a.Services = nil
 	return a
 }
 
