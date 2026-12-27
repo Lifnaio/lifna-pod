@@ -386,34 +386,136 @@ func ensureRouter(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 	return nil
 }
 
+// RedisHealthTimeout is how long a new cache sidecar has to answer an authenticated PING before
+// it is rolled back. Tests shorten it.
+var RedisHealthTimeout = 30 * time.Second
+
+// redisPing authenticates through REDISCLI_AUTH, which valkey-cli and redis-cli both read, so
+// the password stays out of the process list.
+const redisPing = `REDISCLI_AUTH="$LIFNA_REDIS_PASSWORD" "$(command -v valkey-cli || command -v redis-cli)" ping`
+
 func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 	if s.Redis == nil {
 		return nil
 	}
-	labels, exists, err := inspectLabels(ctx, d, s.Redis.Container)
+	name, prev := s.Redis.Container, s.Redis.Container+"--prev"
+	labels, exists, err := inspectLabels(ctx, d, name)
 	if err != nil {
 		return err
 	}
 	if exists && labels["lifna.site"] != s.Site {
-		return fmt.Errorf("%s exists but is not a Lifna container for site %s", s.Redis.Container, s.Site)
+		return fmt.Errorf("%s exists but is not a Lifna container for site %s", name, s.Site)
 	}
-	if exists && labels["lifna.redis_auth"] == "1" {
-		_, err := d.Run(ctx, "start", s.Redis.Container)
+	// A retained sidecar from a replacement that was interrupted half way.
+	prevLabels, prevExists, err := inspectLabels(ctx, d, prev)
+	if err != nil {
 		return err
 	}
-	if exists {
-		r.Log("info", "replacing Redis sidecar that has no password")
-		if _, err := d.Run(ctx, "rm", "-f", s.Redis.Container); err != nil {
+	if prevExists && prevLabels["lifna.site"] != s.Site {
+		return fmt.Errorf("%s exists but is not a Lifna container for site %s", prev, s.Site)
+	}
+	if prevExists && !exists {
+		r.Log("warn", "restoring "+name+" from an interrupted replacement")
+		if _, err := d.Run(ctx, "rename", prev, name); err != nil {
+			return err
+		}
+		labels, exists, prevExists = prevLabels, true, false
+	}
+	if prevExists {
+		if _, err := d.Run(ctx, "rm", "-f", prev); err != nil && !isNoSuch(err) {
 			return err
 		}
 	}
-	return withEnvFile(map[string]string{"LIFNA_REDIS_PASSWORD": s.Redis.Password}, func(path string) error {
-		_, err := d.Run(ctx, "run", "-d", "--name", s.Redis.Container, "--restart", "unless-stopped",
+	if exists && labels["lifna.redis_auth"] == "1" && labels["lifna.redis_image"] == s.Redis.Image {
+		_, err := d.Run(ctx, "start", name)
+		return err
+	}
+
+	// The replacement image is pulled and checked before the current sidecar is touched, so a
+	// registry outage or a bad reference leaves the site on its working cache.
+	img, err := prepareImage(ctx, d, s.Redis.Image, true, r)
+	if err != nil {
+		if exists && labels["lifna.redis_auth"] == "1" {
+			r.Log("warn", "keeping the current cache sidecar: "+err.Error())
+			_, startErr := d.Run(ctx, "start", name)
+			return startErr
+		}
+		return fmt.Errorf("cache sidecar: %w", err)
+	}
+
+	if exists {
+		// The sidecar is only a cache with no volume, so swapping its image (Redis to Valkey, say)
+		// costs the site a cold cache. The old one is kept, stopped, until the new one answers.
+		r.Log("info", "replacing the cache sidecar to run "+s.Redis.Image+" with a password")
+		if _, err := d.Run(ctx, "stop", name); err != nil && !isNoSuch(err) {
+			return err
+		}
+		if _, err := d.Run(ctx, "rename", name, prev); err != nil {
+			_, _ = d.Run(ctx, "start", name)
+			return err
+		}
+	}
+	err = withEnvFile(map[string]string{"LIFNA_REDIS_PASSWORD": s.Redis.Password}, func(path string) error {
+		_, err := d.Run(ctx, "run", "-d", "--name", name, "--restart", "unless-stopped",
 			"--network", s.Network, "--env-file", path,
 			"--label", "lifna.site="+s.Site, "--label", "lifna.role=redis", "--label", "lifna.redis_auth=1",
-			s.Redis.Image, "sh", "-c", `exec redis-server --requirepass "$LIFNA_REDIS_PASSWORD"`)
+			"--label", "lifna.redis_image="+s.Redis.Image, "--pull=never",
+			// Valkey images name the server valkey-server; Redis images call it redis-server.
+			img.Ref, "sh", "-c", `exec "$(command -v valkey-server || command -v redis-server)" --requirepass "$LIFNA_REDIS_PASSWORD"`)
 		return err
 	})
+	if err == nil {
+		err = waitForRedis(ctx, d, name, time.Now().Add(RedisHealthTimeout))
+	}
+	if err != nil {
+		if !exists {
+			return fmt.Errorf("starting the cache sidecar: %w", err)
+		}
+		return rollBackRedis(ctx, d, name, prev, err, r)
+	}
+	if exists {
+		if _, err := d.Run(ctx, "rm", "-f", prev); err != nil && !isNoSuch(err) {
+			r.Log("warn", "could not remove the previous cache sidecar "+prev+": "+err.Error())
+		}
+	}
+	return nil
+}
+
+func waitForRedis(ctx context.Context, d Docker, name string, deadline time.Time) error {
+	last := ""
+	for {
+		res, err := d.Exec(ctx, nil, "exec", name, "sh", "-c", redisPing)
+		if err == nil && res.ExitCode == 0 && strings.TrimSpace(string(res.Stdout)) == "PONG" {
+			return nil
+		}
+		if err != nil {
+			last = err.Error()
+		} else {
+			last = strings.TrimSpace(string(res.Stdout) + " " + string(res.Stderr))
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s did not answer an authenticated PING: %s", name, truncate(last))
+		}
+		if err := sleep(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// rollBackRedis puts the previous sidecar back under its own name, so the site's settings,
+// which address it by name, reach it again.
+func rollBackRedis(ctx context.Context, d Docker, name, prev string, cause error, r Reporter) error {
+	r.Log("warn", "the new cache sidecar failed, restoring the previous one: "+cause.Error())
+	if _, err := d.Run(ctx, "rm", "-f", name); err != nil && !isNoSuch(err) {
+		return fmt.Errorf("%w; removing the failed sidecar also failed: %v", cause, err)
+	}
+	if _, err := d.Run(ctx, "rename", prev, name); err != nil {
+		return fmt.Errorf("%w; restoring %s also failed: %v", cause, prev, err)
+	}
+	if _, err := d.Run(ctx, "start", name); err != nil {
+		return fmt.Errorf("%w; starting the restored sidecar also failed: %v", cause, err)
+	}
+	return fmt.Errorf("the new cache sidecar was rolled back: %w", cause)
 }
 
 // ensureMeilisearch runs, or removes, the environment's Meilisearch. It publishes no port: only
