@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,10 @@ var (
 // archiveKinds are the parts of a backup, in the order they are taken and restored.
 var archiveKinds = []string{"db", "files"}
 
+// copyKinds are what environment.backup@2 can take, for a copy that isn't a restore point. The
+// site's own code is only ever copied out: restores leave it alone.
+var copyKinds = []string{"db", "files", "code"}
+
 type transfer struct {
 	URL     string     `json:"url"`
 	Headers headerList `json:"headers"`
@@ -111,12 +116,9 @@ type backupParams struct {
 }
 
 func (p *backupParams) validate(field string) ([]byte, error) {
-	if !siteSlug.MatchString(p.Site) || !containerName.MatchString(p.Container) || !strings.HasPrefix(p.Container, "lifna-"+p.Site+"-") {
-		return nil, errors.New("params.site and params.container must name a Lifna environment")
-	}
-	key, err := base64.StdEncoding.DecodeString(p.Key)
-	if err != nil || len(key) != sealed.KeySize || p.KeyID == 0 {
-		return nil, errors.New("params.key must be a base64 32-byte key with a key_id")
+	key, err := p.validateKey()
+	if err != nil {
+		return nil, err
 	}
 	transfers := p.Uploads
 	if field == "downloads" {
@@ -136,6 +138,37 @@ func (p *backupParams) validate(field string) ([]byte, error) {
 		if field == "downloads" && !sha256Hex.MatchString(t.SHA256) {
 			return nil, fmt.Errorf("params.downloads.%s.sha256 is required", kind)
 		}
+	}
+	return key, nil
+}
+
+// validateCopy accepts any choice of db, files and code.
+func (p *backupParams) validateCopy() ([]byte, error) {
+	key, err := p.validateKey()
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Uploads) == 0 {
+		return nil, errors.New("params.uploads must have db, files or code")
+	}
+	for kind, t := range p.Uploads {
+		if !slices.Contains(copyKinds, kind) {
+			return nil, errors.New("params.uploads must have db, files or code")
+		}
+		if err := t.validate(); err != nil {
+			return nil, fmt.Errorf("params.uploads.%s: %w", kind, err)
+		}
+	}
+	return key, nil
+}
+
+func (p *backupParams) validateKey() ([]byte, error) {
+	if !siteSlug.MatchString(p.Site) || !containerName.MatchString(p.Container) || !strings.HasPrefix(p.Container, "lifna-"+p.Site+"-") {
+		return nil, errors.New("params.site and params.container must name a Lifna environment")
+	}
+	key, err := base64.StdEncoding.DecodeString(p.Key)
+	if err != nil || len(key) != sealed.KeySize || p.KeyID == 0 {
+		return nil, errors.New("params.key must be a base64 32-byte key with a key_id")
 	}
 	return key, nil
 }
@@ -184,6 +217,18 @@ const filesArchive = `set -e
 mkdir -p "$1/sites/default/files"
 tar -czf - --exclude='files/.lifna-restore.*' -C "$1/sites/default" files`
 
+// codeArchive leaves out what a copy of the code must not carry: the uploads and database that have
+// archives of their own, what Composer puts back, git's history and anything that can hold a secret.
+// Core applies the same list to sites it hosts itself.
+const codeArchive = `set -e
+tar -czf - \
+    --exclude=./db --exclude=./web/sites/default/files --exclude=./public_html/sites/default/files --exclude=./sites/default/files \
+    --exclude=./.git --exclude=./vendor --exclude='./.lifna-runner-*' \
+    --exclude=.env --exclude='.env.*' --exclude=.ssh --exclude=.aws --exclude=.netrc --exclude=.htpasswd --exclude=auth.json \
+    --exclude=private --exclude=private_files --exclude='*.pem' --exclude='*.key' --exclude='*.p12' --exclude='*.pfx' \
+    --exclude=id_rsa --exclude=id_ed25519 --exclude=settings.php --exclude='settings.*.php' --exclude=lifna.settings.php \
+    -C "$1" .`
+
 // filesRestore accepts archives from either side: a Pod's own, and the layouts Core has used. It
 // unpacks inside the files folder and swaps what is in it, because Drupal makes sites/default
 // read-only and then the folder itself can't be removed or replaced. Making folders writable is only
@@ -210,6 +255,10 @@ func dbDumpArgs(container string) []string {
 
 func filesArchiveArgs(container, docroot string) []string {
 	return []string{"exec", "-u", "www-data", container, "sh", "-c", filesArchive, "sh", docroot}
+}
+
+func codeArchiveArgs(container string) []string {
+	return []string{"exec", "-u", "www-data", container, "sh", "-c", codeArchive, "sh", "/var/www/html"}
 }
 
 func dbRestoreArgs(container string) []string {
@@ -327,12 +376,21 @@ func environmentReady(ctx context.Context, d Docker, p *backupParams) (string, e
 }
 
 func environmentBackup(d StreamDocker, client *http.Client) Handler {
+	return takeBackup(d, client, func(p *backupParams) ([]byte, error) { return p.validate("uploads") })
+}
+
+// environmentCopy is environment.backup@2: the same sealed archives, but only the ones asked for.
+func environmentCopy(d StreamDocker, client *http.Client) Handler {
+	return takeBackup(d, client, (*backupParams).validateCopy)
+}
+
+func takeBackup(d StreamDocker, client *http.Client, validate func(*backupParams) ([]byte, error)) Handler {
 	return func(ctx context.Context, raw json.RawMessage, r Reporter) (map[string]any, error) {
 		var p backupParams
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, fmt.Errorf("params: %w", err)
 		}
-		key, err := p.validate("uploads")
+		key, err := validate(&p)
 		if err != nil {
 			return nil, err
 		}
@@ -341,8 +399,10 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		if err != nil {
 			return nil, err
 		}
-		if err := checkMariaDB(ctx, d, p.Container); err != nil {
-			return nil, err
+		if _, ok := p.Uploads["db"]; ok {
+			if err := checkMariaDB(ctx, d, p.Container); err != nil {
+				return nil, err
+			}
 		}
 
 		dir, err := os.MkdirTemp("", "lifna-backup-")
@@ -354,19 +414,27 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 		commands := map[string][]string{
 			"db":    dbDumpArgs(p.Container),
 			"files": filesArchiveArgs(p.Container, docroot),
+			"code":  codeArchiveArgs(p.Container),
 		}
 		result := map[string]any{}
-		for i, kind := range archiveKinds {
-			r.Progress("archive "+kind, 10+i*40)
+		step, done := 80/len(p.Uploads), 10
+		for _, kind := range copyKinds {
+			target, wanted := p.Uploads[kind]
+			if !wanted {
+				continue
+			}
+			r.Progress("archive "+kind, done)
 			path := dir + "/" + kind + ".enc"
 			size, sum, err := sealFromContainer(ctx, d, commands[kind], path, key, p.KeyID)
 			if err != nil {
 				return nil, fmt.Errorf("%s archive: %w", kind, err)
 			}
-			r.Progress("upload "+kind, 30+i*40)
-			if err := upload(ctx, client, p.Uploads[kind], path, size); err != nil {
+			r.Progress("upload "+kind, done+step/2)
+			if err := upload(ctx, client, target, path, size); err != nil {
 				return nil, fmt.Errorf("%s upload: %w", kind, err)
 			}
+			_ = os.Remove(path)
+			done += step
 			r.Log("info", fmt.Sprintf("uploaded %s archive (%d bytes)", kind, size))
 			result[kind] = map[string]any{"bytes": size, "sha256": sum}
 		}
