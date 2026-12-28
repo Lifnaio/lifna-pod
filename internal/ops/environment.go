@@ -565,6 +565,10 @@ func ensureMeilisearch(ctx context.Context, d Docker, s *envSpec, r Reporter) er
 		return nil
 	}
 	if exists && labels["lifna.meilisearch_image"] == m.Image {
+		// A changed limit reaches a running search engine without a restart. Keeping the old one is no reason to fail a deploy.
+		if _, err := d.Run(ctx, "update", "--memory", m.Memory, "--memory-swap", m.Memory, m.Container); err != nil {
+			r.Log("warn", "could not change the memory limit of "+m.Container+": "+err.Error())
+		}
 		_, err := d.Run(ctx, "start", m.Container)
 		return err
 	}
@@ -579,7 +583,7 @@ func ensureMeilisearch(ctx context.Context, d Docker, s *envSpec, r Reporter) er
 	}
 	return withEnvFile(m.Env, func(path string) error {
 		_, err := d.Run(ctx, "run", "-d", "--name", m.Container, "--restart", "unless-stopped",
-			"--network", s.Network, "--memory", m.Memory, "--env-file", path,
+			"--network", s.Network, "--memory", m.Memory, "--memory-swap", m.Memory, "--env-file", path,
 			"--label", "lifna.site="+s.Site, "--label", "lifna.role=meilisearch", "--label", "lifna.meilisearch_image="+m.Image,
 			"-v", m.Volume+":/meili_data", m.Image)
 		return err
