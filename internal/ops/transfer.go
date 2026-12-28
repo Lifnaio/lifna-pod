@@ -28,9 +28,23 @@ type transferParams struct {
 	Uploads   map[string]transfer `json:"uploads"`
 	Downloads map[string]transfer `json:"downloads"`
 	// Scrub is nil for a copy that keeps everything.
-	Scrub *struct {
-		Rules []scrubRule `json:"rules"`
-	} `json:"scrub"`
+	Scrub *scrubParams `json:"scrub"`
+}
+
+type scrubParams struct {
+	Rules []scrubRule `json:"rules"`
+}
+
+func (s *scrubParams) validate() error {
+	if s == nil {
+		return nil
+	}
+	for _, rule := range s.Rules {
+		if !ruleName.MatchString(rule.Name) || strings.TrimSpace(rule.SQL) == "" {
+			return errors.New("params.scrub.rules each need a name and sql")
+		}
+	}
+	return nil
 }
 
 func (p *transferParams) validate(transfers map[string]transfer, field string) error {
@@ -51,14 +65,7 @@ func (p *transferParams) validate(transfers map[string]transfer, field string) e
 			return fmt.Errorf("params.downloads.%s needs sha256 and bytes", kind)
 		}
 	}
-	if p.Scrub != nil {
-		for _, rule := range p.Scrub.Rules {
-			if !ruleName.MatchString(rule.Name) || strings.TrimSpace(rule.SQL) == "" {
-				return errors.New("params.scrub.rules each need a name and sql")
-			}
-		}
-	}
-	return nil
+	return p.Scrub.validate()
 }
 
 func environmentExport(d StreamDocker, client *http.Client) Handler {
@@ -285,12 +292,8 @@ func saveFromContainer(ctx context.Context, d Streamer, args []string, archive s
 	}
 	defer f.Close()
 	out := &countingWriter{w: f}
-	code, stderr, err := d.Stream(ctx, nil, out, args...)
-	if err != nil {
+	if err := streamFromContainer(ctx, d, args, out); err != nil {
 		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("exit %d: %s", code, truncate(stderr))
 	}
 	if out.n == 0 {
 		return errors.New("the archive was empty")

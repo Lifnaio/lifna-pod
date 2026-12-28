@@ -113,9 +113,14 @@ type backupParams struct {
 	KeyID     uint64              `json:"key_id"`
 	Uploads   map[string]transfer `json:"uploads"`
 	Downloads map[string]transfer `json:"downloads"`
+	// Scrub is only for copies. A restore point always keeps everything.
+	Scrub *scrubParams `json:"scrub"`
 }
 
 func (p *backupParams) validate(field string) ([]byte, error) {
+	if p.Scrub != nil {
+		return nil, errors.New("params.scrub is only for environment.backup@2")
+	}
 	key, err := p.validateKey()
 	if err != nil {
 		return nil, err
@@ -158,6 +163,9 @@ func (p *backupParams) validateCopy() ([]byte, error) {
 		if err := t.validate(); err != nil {
 			return nil, fmt.Errorf("params.uploads.%s: %w", kind, err)
 		}
+	}
+	if err := p.Scrub.validate(); err != nil {
+		return nil, err
 	}
 	return key, nil
 }
@@ -379,7 +387,8 @@ func environmentBackup(d StreamDocker, client *http.Client) Handler {
 	return takeBackup(d, client, func(p *backupParams) ([]byte, error) { return p.validate("uploads") })
 }
 
-// environmentCopy is environment.backup@2: the same sealed archives, but only the ones asked for.
+// environmentCopy is environment.backup@2: the same sealed archives, but only the ones asked for, and
+// with personal data removed from the database when Core sends rules for it.
 func environmentCopy(d StreamDocker, client *http.Client) Handler {
 	return takeBackup(d, client, (*backupParams).validateCopy)
 }
@@ -425,10 +434,25 @@ func takeBackup(d StreamDocker, client *http.Client, validate func(*backupParams
 			}
 			r.Progress("archive "+kind, done)
 			path := dir + "/" + kind + ".enc"
-			size, sum, err := sealFromContainer(ctx, d, commands[kind], path, key, p.KeyID)
+			produce := func(w io.Writer) error { return streamFromContainer(ctx, d, commands[kind], w) }
+			if kind == "db" && p.Scrub != nil {
+				plain := dir + "/db.gz"
+				if err := saveFromContainer(ctx, d, commands[kind], plain); err != nil {
+					return nil, fmt.Errorf("db archive: %w", err)
+				}
+				r.Progress("scrub db", done+step/4)
+				applied, skipped, err := scrubArchive(ctx, d, p.Site, plain, p.Scrub.Rules)
+				if err != nil {
+					return nil, fmt.Errorf("personal data could not be removed, so nothing was copied: %w", err)
+				}
+				result["scrub"] = map[string]any{"applied": applied, "skipped": skipped}
+				produce = func(w io.Writer) error { return copyFile(w, plain) }
+			}
+			size, sum, err := seal(path, key, p.KeyID, produce)
 			if err != nil {
 				return nil, fmt.Errorf("%s archive: %w", kind, err)
 			}
+			_ = os.Remove(dir + "/" + kind + ".gz")
 			r.Progress("upload "+kind, done+step/2)
 			if err := upload(ctx, client, target, path, size); err != nil {
 				return nil, fmt.Errorf("%s upload: %w", kind, err)
@@ -442,8 +466,8 @@ func takeBackup(d StreamDocker, client *http.Client, validate func(*backupParams
 	}
 }
 
-// sealFromContainer runs an archiving command in the container and encrypts its output to path.
-func sealFromContainer(ctx context.Context, d Streamer, args []string, path string, key []byte, keyID uint64) (int64, string, error) {
+// seal encrypts what produce writes to path.
+func seal(path string, key []byte, keyID uint64, produce func(io.Writer) error) (int64, string, error) {
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 0, "", err
@@ -460,16 +484,13 @@ func sealFromContainer(ctx context.Context, d Streamer, args []string, path stri
 		_ = pr.CloseWithError(err)
 		sealErr <- err
 	}()
-	code, stderr, runErr := d.Stream(ctx, nil, plain, args...)
+	produceErr := produce(plain)
 	_ = pw.Close()
 	if err := <-sealErr; err != nil {
 		return 0, "", err
 	}
-	if runErr != nil {
-		return 0, "", runErr
-	}
-	if code != 0 {
-		return 0, "", fmt.Errorf("exit %d: %s", code, truncate(stderr))
+	if produceErr != nil {
+		return 0, "", produceErr
 	}
 	if plain.n == 0 {
 		return 0, "", errors.New("the archive was empty")
@@ -478,6 +499,28 @@ func sealFromContainer(ctx context.Context, d Streamer, args []string, path stri
 		return 0, "", err
 	}
 	return counter.n, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// streamFromContainer runs an archiving command in the container and writes its output to w.
+func streamFromContainer(ctx context.Context, d Streamer, args []string, w io.Writer) error {
+	code, stderr, err := d.Stream(ctx, nil, w, args...)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("exit %d: %s", code, truncate(stderr))
+	}
+	return nil
+}
+
+func copyFile(w io.Writer, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
 }
 
 type countingWriter struct {

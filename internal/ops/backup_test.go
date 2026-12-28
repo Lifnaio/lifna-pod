@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -580,5 +581,57 @@ func TestFailedProbeStopsRestoreBeforeAnythingDestructive(t *testing.T) {
 	}
 	if len(d.restored) != 0 || strings.Contains(strings.Join(d.calls, "\n"), "sql:drop") {
 		t.Fatalf("site was touched: restored %v calls %v", d.restored, d.calls)
+	}
+}
+
+func scrubbedCopyParams(srv *httptest.Server, key []byte, kinds ...string) json.RawMessage {
+	return backupParamsJSON(srv, key, func(p map[string]any) {
+		uploads := map[string]any{}
+		for _, kind := range kinds {
+			uploads[kind] = map[string]any{"url": srv.URL + "/b/41/" + kind + ".enc?X-Amz-Signature=sig"}
+		}
+		p["uploads"] = uploads
+		p["scrub"] = json.RawMessage(emailRule)
+	})
+}
+
+func TestCopyRemovesPersonalDataBeforeSealing(t *testing.T) {
+	PollInterval = 0
+	d := newTransferDocker()
+	d.failSQL["webform_submission"] = "ERROR 1146 (42S02) at line 1: Table 'x.webform_submission' doesn't exist"
+	store, srv := newBucket(t)
+	key := backupKey(t)
+
+	res, err := environmentCopy(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, key, "db", "files", "code"), &nopReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain bytes.Buffer
+	if err := sealed.Decrypt(&plain, bytes.NewReader(store.objects["/b/41/db.enc"]), key, 41); err != nil {
+		t.Fatal(err)
+	}
+	if got := gunzip(t, plain.Bytes()); got != "-- scrubbed dump\n" {
+		t.Fatalf("sealed %q, not the scrubbed copy", got)
+	}
+	scrub := res["scrub"].(map[string]any)
+	if fmt.Sprint(scrub["applied"], scrub["skipped"]) != "[emails] [webform]" || len(store.objects) != 3 {
+		t.Fatalf("result %v", res)
+	}
+	if len(d.restored) != 0 || !strings.HasPrefix(d.rootSQL[len(d.rootSQL)-1], "DROP DATABASE") {
+		t.Fatal("the site was written to or the copy was left behind")
+	}
+}
+
+func TestCopyUploadsNothingWhenPersonalDataStays(t *testing.T) {
+	PollInterval = 0
+	d := newTransferDocker()
+	d.failSQL["SET mail"] = "ERROR 1054 (42S22) at line 1: Unknown column"
+	store, srv := newBucket(t)
+	_, err := environmentCopy(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, backupKey(t), "db", "files", "code"), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "nothing was copied") || len(store.objects) != 0 {
+		t.Fatalf("%v, uploaded %d", err, len(store.objects))
+	}
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, backupKey(t), "db", "files"), &nopReporter{}); err == nil || !strings.Contains(err.Error(), "params.scrub") {
+		t.Fatalf("a restore point was scrubbed: %v", err)
 	}
 }
