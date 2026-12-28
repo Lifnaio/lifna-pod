@@ -10,6 +10,7 @@ This is an early release. The agent enrols with Core, reports health and capacit
 - **Its own key.** At enrolment the agent generates an Ed25519 key pair in `/etc/lifna-pod/pod.key` (mode 0600). Only the public key goes to Core.
 - **Single-use enrolment.** Core issues a token that works once and expires after 15 minutes.
 - **Every request signed.** Requests carry a timestamp, a random nonce and a signature over method, URI, timestamp, nonce and body hash. Core rejects stale timestamps and reused nonces, so captured requests can't be replayed.
+- **What it reports.** Heartbeats carry the server's version, capacity and load. Once every five minutes one also carries the CPU and memory each Lifna container used, read from its cgroup, so Core can show what a site's web server, database and cache use. Nothing from inside a container is read.
 - **Revocable.** Core can revoke a Pod, and the Pod's own operator can run `lifna-pod disconnect`. Either way the sites on the server keep serving.
 - **No shell on the host.** Core can only ask for operations from a fixed, versioned catalogue that the Pod advertises, and every job is signed with a Core key the Pod pinned at enrolment. Commands Core runs with `environment.exec` stay inside one site's own container, as `www-data`; Core never gets a shell on the host.
 

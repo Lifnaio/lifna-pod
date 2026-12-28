@@ -39,8 +39,10 @@ var ErrRejected = errors.New("core rejected this pod")
 type Agent struct {
 	Store state.Store
 	Facts facts.Collector
-	Ops   ops.Registry
-	HTTP  *http.Client
+	// Services is nil in tests that don't measure containers.
+	Services *facts.ServiceSampler
+	Ops      ops.Registry
+	HTTP     *http.Client
 	// Downloads fetches release binaries, which take longer than a Core request.
 	Downloads *http.Client
 	Logger    *slog.Logger
@@ -62,6 +64,7 @@ func New(store state.Store) *Agent {
 	a := &Agent{
 		Store:              store,
 		Facts:              facts.Default(),
+		Services:           facts.DefaultServices(),
 		Ops:                ops.Default(ops.CLI{}, ops.WithStateDir(store.Dir)),
 		HTTP:               &http.Client{Timeout: 30 * time.Second},
 		Downloads:          &http.Client{Timeout: 10 * time.Minute},
@@ -162,7 +165,11 @@ func (a *Agent) Heartbeat(ctx context.Context, st state.State) (time.Duration, e
 	if err != nil {
 		return 0, err
 	}
-	body, err := json.Marshal(a.report(ctx))
+	report := a.report(ctx)
+	if a.Services != nil {
+		report.Services = a.Services.Sample(ctx)
+	}
+	body, err := json.Marshal(report)
 	if err != nil {
 		return 0, err
 	}
