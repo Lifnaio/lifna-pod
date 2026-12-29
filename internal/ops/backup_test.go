@@ -10,9 +10,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +41,7 @@ func newStreamDocker() *streamDocker {
 	return &streamDocker{
 		scriptDocker: s,
 		driver:       "mysql",
-		payload:      map[string][]byte{"db": gz([]byte("-- MariaDB dump\nCREATE TABLE users (uid int);")), "files": tgz("files/logo.png", "png")},
+		payload:      map[string][]byte{"db": gz([]byte("-- MariaDB dump\nCREATE TABLE users (uid int);")), "files": tgz("files/logo.png", "png"), "code": tgz("./composer.json", "{}")},
 		restored:     map[string][]byte{},
 	}
 }
@@ -63,6 +67,8 @@ func (s *streamDocker) Stream(_ context.Context, stdin io.Reader, stdout io.Writ
 	kind := "files"
 	if strings.Contains(joined, "drush sql:") {
 		kind = "db"
+	} else if strings.Contains(joined, "--exclude=./vendor") {
+		kind = "code"
 	}
 	if stdin != nil {
 		b, _ := io.ReadAll(stdin)
@@ -181,6 +187,94 @@ func TestBackupUploadsEncryptedArchivesOnly(t *testing.T) {
 	}
 }
 
+func TestCopyTakesOnlyWhatWasAskedFor(t *testing.T) {
+	PollInterval = 0
+	d := newStreamDocker()
+	d.driver = "" // a site that never finished the installer still has code
+	store, srv := newBucket(t)
+	key := backupKey(t)
+	params := backupParamsJSON(srv, key, func(p map[string]any) {
+		p["uploads"] = map[string]any{"code": map[string]any{"url": srv.URL + "/b/41/code.enc?X-Amz-Signature=sig"}}
+	})
+
+	res, err := environmentCopy(d, srv.Client())(context.Background(), params, &nopReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain bytes.Buffer
+	if err := sealed.Decrypt(&plain, bytes.NewReader(store.objects["/b/41/code.enc"]), key, 41); err != nil || !bytes.Equal(plain.Bytes(), d.payload["code"]) {
+		t.Fatalf("code does not decrypt to the archive: %v", err)
+	}
+	if len(store.objects) != 1 || len(res) != 1 || d.called("drush sql:dump") {
+		t.Fatalf("took more than the code: %v %v", res, d.calls)
+	}
+}
+
+func TestCopyRefusesUnknownPartsAndBackupsStayWhole(t *testing.T) {
+	_, srv := newBucket(t)
+	link := map[string]any{"url": srv.URL + "/x"}
+	for name, uploads := range map[string]map[string]any{"nothing": {}, "private files": {"private": link}} {
+		params := backupParamsJSON(srv, backupKey(t), func(p map[string]any) { p["uploads"] = uploads })
+		if _, err := environmentCopy(newStreamDocker(), srv.Client())(context.Background(), params, &nopReporter{}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	params := backupParamsJSON(srv, backupKey(t), func(p map[string]any) { p["uploads"].(map[string]any)["code"] = link })
+	if _, err := environmentBackup(newStreamDocker(), srv.Client())(context.Background(), params, &nopReporter{}); err == nil {
+		t.Error("a restore point took code")
+	}
+}
+
+// The real script, so a change to the list can't start shipping secrets.
+func TestCodeArchiveLeavesOutSecretsAndDependencies(t *testing.T) {
+	dir := t.TempDir()
+	keep := []string{"composer.json", "composer.lock", "config/sync/core.extension.yml", "web/modules/custom/shop/shop.module", "web/themes/custom/shop/files/icon.svg"}
+	drop := []string{
+		"vendor/autoload.php", ".git/config", "db/drupal.sqlite", "web/sites/default/files/a.png", "web/sites/default/settings.php",
+		"web/sites/default/settings.local.php", "web/sites/default/lifna.settings.php", ".env", ".env.local", "auth.json", "private/report.pdf",
+		"certs/site.key", ".lifna-runner-12/settings.php",
+	}
+	for _, name := range append(append([]string{}, keep...), drop...) {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := exec.Command("sh", "-c", codeArchive, "sh", dir).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for tr := tar.NewReader(zr); ; {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			got[strings.TrimPrefix(h.Name, "./")] = true
+		}
+	}
+	for _, name := range keep {
+		if !got[name] {
+			t.Errorf("%s is missing", name)
+		}
+		delete(got, name)
+	}
+	if len(got) != 0 {
+		t.Errorf("archive also holds %v", got)
+	}
+}
+
 func TestBackupRefusesUnsafeParams(t *testing.T) {
 	d := newStreamDocker()
 	_, srv := newBucket(t)
@@ -290,7 +384,7 @@ func TestDefaultAdvertisesBackupsOnlyWhenDockerCanStream(t *testing.T) {
 		t.Fatal("advertised backups without streaming")
 	}
 	caps := Default(CLI{}).Capabilities()
-	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.drush@1,environment.ensure@1,environment.exec@1,environment.export@1,environment.health@1,environment.import@1,environment.limits@1,environment.restore@1") {
+	if !strings.Contains(strings.Join(caps, ","), "environment.backup@1,environment.backup@2,environment.drush@1,environment.ensure@1,environment.exec@1,environment.export@1,environment.health@1,environment.import@1,environment.limits@1,environment.restore@1") {
 		t.Fatalf("caps %v", caps)
 	}
 }
@@ -487,5 +581,57 @@ func TestFailedProbeStopsRestoreBeforeAnythingDestructive(t *testing.T) {
 	}
 	if len(d.restored) != 0 || strings.Contains(strings.Join(d.calls, "\n"), "sql:drop") {
 		t.Fatalf("site was touched: restored %v calls %v", d.restored, d.calls)
+	}
+}
+
+func scrubbedCopyParams(srv *httptest.Server, key []byte, kinds ...string) json.RawMessage {
+	return backupParamsJSON(srv, key, func(p map[string]any) {
+		uploads := map[string]any{}
+		for _, kind := range kinds {
+			uploads[kind] = map[string]any{"url": srv.URL + "/b/41/" + kind + ".enc?X-Amz-Signature=sig"}
+		}
+		p["uploads"] = uploads
+		p["scrub"] = json.RawMessage(emailRule)
+	})
+}
+
+func TestCopyRemovesPersonalDataBeforeSealing(t *testing.T) {
+	PollInterval = 0
+	d := newTransferDocker()
+	d.failSQL["webform_submission"] = "ERROR 1146 (42S02) at line 1: Table 'x.webform_submission' doesn't exist"
+	store, srv := newBucket(t)
+	key := backupKey(t)
+
+	res, err := environmentCopy(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, key, "db", "files", "code"), &nopReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain bytes.Buffer
+	if err := sealed.Decrypt(&plain, bytes.NewReader(store.objects["/b/41/db.enc"]), key, 41); err != nil {
+		t.Fatal(err)
+	}
+	if got := gunzip(t, plain.Bytes()); got != "-- scrubbed dump\n" {
+		t.Fatalf("sealed %q, not the scrubbed copy", got)
+	}
+	scrub := res["scrub"].(map[string]any)
+	if fmt.Sprint(scrub["applied"], scrub["skipped"]) != "[emails] [webform]" || len(store.objects) != 3 {
+		t.Fatalf("result %v", res)
+	}
+	if len(d.restored) != 0 || !strings.HasPrefix(d.rootSQL[len(d.rootSQL)-1], "DROP DATABASE") {
+		t.Fatal("the site was written to or the copy was left behind")
+	}
+}
+
+func TestCopyUploadsNothingWhenPersonalDataStays(t *testing.T) {
+	PollInterval = 0
+	d := newTransferDocker()
+	d.failSQL["SET mail"] = "ERROR 1054 (42S22) at line 1: Unknown column"
+	store, srv := newBucket(t)
+	_, err := environmentCopy(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, backupKey(t), "db", "files", "code"), &nopReporter{})
+	if err == nil || !strings.Contains(err.Error(), "nothing was copied") || len(store.objects) != 0 {
+		t.Fatalf("%v, uploaded %d", err, len(store.objects))
+	}
+	if _, err := environmentBackup(d, srv.Client())(context.Background(), scrubbedCopyParams(srv, backupKey(t), "db", "files"), &nopReporter{}); err == nil || !strings.Contains(err.Error(), "params.scrub") {
+		t.Fatalf("a restore point was scrubbed: %v", err)
 	}
 }
