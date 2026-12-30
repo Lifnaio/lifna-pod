@@ -186,6 +186,8 @@ LIFNA_DOCKER_INTEGRATION=1 go test -tags integration -run Integration -v ./inter
 
 The agent uses only the Go standard library.
 
+Releases are published and approved by the maintainer: see [docs/releasing.md](docs/releasing.md).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,11 @@
+# Groups pull requests by label when GitHub generates release notes. Unlabelled ones land under Changes.
+changelog:
+  categories:
+    - title: Security
+      labels: [security]
+    - title: Changes
+      labels: ['*']
+      exclude:
+        labels: [dependencies]
+    - title: Dependencies
+      labels: [dependencies]
