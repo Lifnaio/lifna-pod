@@ -1,10 +1,11 @@
 {
-  "name": "Only c-archer creates release tags",
+  "name": "Only release managers create release tags",
   "target": "tag",
   "enforcement": "active",
   "conditions": { "ref_name": { "include": ["refs/tags/v*"], "exclude": [] } },
   "bypass_actors": [
-    { "actor_id": 84970509, "actor_type": "User", "bypass_mode": "always" }
+    { "actor_id": 84970509, "actor_type": "User", "bypass_mode": "always" },
+    { "actor_id": 67634910, "actor_type": "User", "bypass_mode": "always" }
   ],
   "rules": [
     { "type": "creation" },

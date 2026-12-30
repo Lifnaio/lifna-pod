@@ -42,14 +42,20 @@ jobs:
       actions: read
     steps:
       # The production environment is the real gate. This still refuses everyone else if its settings are ever loosened.
-      - name: Only the release manager releases
+      - name: Only release managers release
         env:
-          ACTORS: ${{ github.actor }} ${{ github.triggering_actor }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
-          if [ "$ACTORS" != "c-archer c-archer" ]; then
-            echo "::error::Only c-archer can release. This run was started by: $ACTORS"
-            exit 1
-          fi
+          for user in "$ACTOR" "$TRIGGERING_ACTOR"; do
+            case "$user" in
+              c-archer | chris-archer-whisky) ;;
+              *)
+                echo "::error::Only c-archer and chris-archer-whisky can release. This run was started by: $user"
+                exit 1
+                ;;
+            esac
+          done
       - name: Only version tags are released
         env:
           REF: ${{ github.ref }}
