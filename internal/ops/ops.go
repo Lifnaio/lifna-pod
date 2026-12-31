@@ -120,6 +120,7 @@ func Default(d Docker, opts ...Option) Registry {
 		"environment.drush@1":  guarded(st, false, environmentDrush(d)),
 		"resources.remove@1":   guarded(st, false, resourcesRemove(d)),
 		"database.ensure@1":    databaseEnsure(d),
+		ResourcesCapability:    siteResources(d),
 		"git.fetch@1":          gitFetch(d),
 		"git.push@1":           gitPush(d),
 		"environment.exec@1":   guarded(st, false, environmentExec(d)),

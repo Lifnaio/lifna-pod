@@ -39,6 +39,8 @@ type redisSpec struct {
 	Container string `json:"container"`
 	Image     string `json:"image"`
 	Password  string `json:"password"`
+	// MaxMemoryMB is what a new sidecar starts with; site.resources changes it afterwards. 0 is no limit.
+	MaxMemoryMB int `json:"max_memory_mb"`
 }
 
 // meilisearchSpec is the environment's own search sidecar. Enabled=false asks for it, and its
@@ -113,6 +115,11 @@ func (s *envSpec) validate(needImage bool) error {
 	if s.Redis != nil {
 		if s.Redis.Container != "lifna-"+s.Site+"-redis" || !imageRef.MatchString(s.Redis.Image) || len(s.Redis.Password) < 16 || strings.ContainsAny(s.Redis.Password, "\r\n\x00") {
 			return errors.New("params.redis needs container lifna-<site>-redis, a valid image and a password of 16+ characters")
+		}
+		if s.Redis.MaxMemoryMB != 0 {
+			if err := validCacheSize(s.Redis.MaxMemoryMB); err != nil {
+				return fmt.Errorf("params.redis.max_memory_mb %w", err)
+			}
 		}
 	}
 	if s.Meilisearch != nil {
@@ -414,6 +421,12 @@ var RedisHealthTimeout = 30 * time.Second
 // the password stays out of the process list.
 const redisPing = `REDISCLI_AUTH="$LIFNA_REDIS_PASSWORD" "$(command -v valkey-cli || command -v redis-cli)" ping`
 
+// redisStart reads the size file, so a limit site.resources changed later survives a restart. The
+// first start writes it, and 0mb means no limit.
+const redisStart = `conf=` + cacheSizeFile + `
+[ -f "$conf" ] || printf 'maxmemory %smb\nmaxmemory-policy ` + cachePolicy + `\n' "$LIFNA_REDIS_MAX_MB" > "$conf"
+exec "$(command -v valkey-server || command -v redis-server)" "$conf" --requirepass "$LIFNA_REDIS_PASSWORD"`
+
 func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 	if s.Redis == nil {
 		return nil
@@ -475,13 +488,13 @@ func ensureRedis(ctx context.Context, d Docker, s *envSpec, r Reporter) error {
 			return err
 		}
 	}
-	err = withEnvFile(map[string]string{"LIFNA_REDIS_PASSWORD": s.Redis.Password}, func(path string) error {
+	err = withEnvFile(map[string]string{"LIFNA_REDIS_PASSWORD": s.Redis.Password, "LIFNA_REDIS_MAX_MB": strconv.Itoa(s.Redis.MaxMemoryMB)}, func(path string) error {
 		_, err := d.Run(ctx, "run", "-d", "--name", name, "--restart", "unless-stopped",
 			"--network", s.Network, "--env-file", path,
 			"--label", "lifna.site="+s.Site, "--label", "lifna.role=redis", "--label", "lifna.redis_auth=1",
 			"--label", "lifna.redis_image="+s.Redis.Image, "--pull=never",
 			// Valkey images name the server valkey-server; Redis images call it redis-server.
-			img.Ref, "sh", "-c", `exec "$(command -v valkey-server || command -v redis-server)" --requirepass "$LIFNA_REDIS_PASSWORD"`)
+			img.Ref, "sh", "-c", redisStart)
 		return err
 	})
 	if err == nil {
